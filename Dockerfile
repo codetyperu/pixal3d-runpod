@@ -110,11 +110,19 @@ RUN mkdir -p /tmp/extensions \
     && python3 -m pip install --no-build-isolation /tmp/extensions/nvdiffrec \
     && git clone --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/extensions/CuMesh \
     && python3 -m pip install --no-build-isolation /tmp/extensions/CuMesh \
-    && git clo[™HK\™Xİ\œÚ]™HÎ‹ËÙÚ]X‹˜ÛÛKÒ™Y™œ™^VX[™ËÑ›^ÑSSK™Ú]İ\Ù^[œÚ[ÛœËÑ›^ÑSSHˆ	‰ˆ]ÛŒÈ[H\[œİ[K[›ËXZ[Z\ÛÛ][Ûˆİ\Ù^[œÚ[ÛœËÑ›^ÑSSHˆ	‰ˆ]ÛŒÈ[H\[œİ[K[›ËXZ[Z\ÛÛ][ÛˆÛÜÕ‘STËŒ‹ÛË]›Ş[ˆ	‰ˆ›H\™ˆİ\Ù^[œÚ[ÛœÂ‚‘S•ˆUÓ”UH‹ÛÜÔ^[Ñ‹ÛÜÕ‘STËŒ‰ÔUÓ”UH‚‚ˆÈ˜ZÙHÛX[[\ˆ[Ù[È
-S“İŒÈKŒMHĞˆ
-È[ÑÙKLˆKŒÈĞˆ
-È˜[[ØZKÓQˆŒMHPŠHÛÈÛÛİ\È]™H‘T“ÈÚ]X‹Òˆ™]Ú\Â”•SˆZÙ\ˆ\ÛÜÛ[Ù[ËİÜ˜Úˆ	‰ˆÔÒÒÓQOKÛÜÛ[Ù[ËİÜ˜Ú]ÛŒÈXÈš[\ÜÜ˜ÚÈHHÜ˜ÚšX‹›ØY
-	İ˜[[ØZKÓQ‰Ë	Û˜Y‰Ë™]˜Z[™YUYK]šXÙOIØÜIË\İÜ™\ÏUYJNÈš[
-	Ğ˜ZÙYQˆÚÉÊHˆˆ	‰ˆ]ÛŒÈXÈ™œ›ÛHYÙÚ[™Ù˜XÙWÚXˆ[\ÜÛ˜\ÚİÙİÛ›ØYÈÛ˜\ÚİÙİÛ›ØY
-	ØØ[Y[™\KÙ[›İŒË]š]M‹\™]˜Z[‹[™M[IËØØ[Ù\H	ËÛÜÛ[Ù[ËÙ[›İŒÉÊNÈÛ˜\ÚİÙİÛ›ØY
-	ÔZXÚ[™ËÛ[ÙÙKL‹]š]	ËØØ[Ù\IËÛÜÛ[Ù[ËÛ[ÙÙL‰ÊH‚‚•ÓÔ’ÑTˆØ\ÓÔH[™\‹œHØ\Â‚ÓQÈœ]ÛŒÈ‹‹]H‹‹Ø\Ú[™\‹œH—B
+    && git clone --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/extensions/FlexGEMM \
+    && python3 -m pip install --no-build-isolation /tmp/extensions/FlexGEMM \
+    && python3 -m pip install --no-build-isolation /opt/TRELLIS.2/o-voxel \
+    && rm -rf /tmp/extensions
+
+ENV PYTHONPATH="/opt/Pixal3D:/opt/TRELLIS.2:${PYTHONPATH}"
+
+# Bake small helper models (DINOv3 1.15 GB + MoGe-2 1.3 GB + valeoai/NAF ~15 MB) so cold starts have ZERO GitHub/HF fetches
+RUN mkdir -p /opt/models/torch \
+    && TORCH_HOME=/opt/models/torch python3 -c "import torch; m = torch.hub.load('valeoai/NAF', 'naf', pretrained=True, device='cpu', trust_repo=True); print('Baked NAF ok')" \
+    && python3 -c "from huggingface_hub import snapshot_download; snapshot_download('camenduru/dinov3-vitl16-pretrain-lvd1689m', local_dir='/opt/models/dinov3'); snapshot_download('Ruicheng/moge-2-vitl', local_dir='/opt/models/moge2')"
+
+WORKDIR /app
+COPY handler.py /app/
+
+CMD ["python3", "-u", "/app/handler.py"]
