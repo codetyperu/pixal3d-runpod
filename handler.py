@@ -1,0 +1,739 @@
+import base64
+import gc
+import gzip
+import io
+import json
+import math
+import os
+import random
+import sys
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
+
+VOLUME_ROOT = "/runpod-volume"
+MANAGED_HF_CACHE = os.path.join(VOLUME_ROOT, "huggingface-cache", "hub")
+BAKED_TORCH_HOME = os.environ.get("BAKED_TORCH_HOME", "/opt/models/torch")
+
+
+def _resolve_writable_cache_root() -> str:
+    if os.path.isdir(VOLUME_ROOT):
+        candidate = os.path.join(VOLUME_ROOT, "huggingface")
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            probe = os.path.join(candidate, ".write_test")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(probe)
+            return candidate
+        except OSError:
+            pass
+    fallback = os.environ.get("HF_HOME", "/tmp/huggingface")
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
+
+
+CACHE_ROOT = _resolve_writable_cache_root()
+os.environ["HF_HOME"] = CACHE_ROOT
+os.environ["HUGGINGFACE_HUB_CACHE"] = os.path.join(CACHE_ROOT, "hub")
+os.environ["TRANSFORMERS_CACHE"] = os.path.join(CACHE_ROOT, "hub")
+os.environ["TORCH_HOME"] = BAKED_TORCH_HOME if os.path.isdir(BAKED_TORCH_HOME) else os.path.join(CACHE_ROOT, "torch")
+os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ.setdefault("ATTN_BACKEND", "flash_attn")
+os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"] = "/tmp/flex_gemm_autotune.json"
+
+for p in ("/opt/Pixal3D", "/opt/TRELLIS.2"):
+    if p not in sys.path and os.path.isdir(p):
+        sys.path.insert(0, p)
+
+import numpy as np
+import requests
+import runpod
+import torch
+from huggingface_hub import snapshot_download
+from PIL import Image
+
+import o_voxel
+from pixal3d.pipelines import Pixal3DImageTo3DPipeline, Pixal3DMVImageTo3DPipeline
+
+MODEL_ID = os.environ.get("PIXAL3D_MODEL_ID", "TencentARC/Pixal3D")
+DINOV3_LOCAL_DIR = os.environ.get("DINOV3_LOCAL_DIR", "/opt/models/dinov3")
+DINOV3_MODEL_ID = os.environ.get("DINOV3_MODEL_ID", "camenduru/dinov3-vitl16-pretrain-lvd1689m")
+MOGE2_LOCAL_DIR = os.environ.get("MOGE2_LOCAL_DIR", "/opt/models/moge2")
+MOGE2_MODEL_ID = os.environ.get("MOGE2_MODEL_ID", "Ruicheng/moge-2-vitl")
+VALID_PIPELINE_TYPES = {"1024_cascade", "1536_cascade"}
+MAX_INLINE_GZIP_BYTES = int(os.environ.get("MAX_INLINE_GZIP_BYTES", str(6_500_000)))
+WARM_READ_WORKERS = max(1, min(24, int(os.environ.get("WARM_READ_WORKERS", "12"))))
+
+# Canonical 4-view camera rig from Pixal3D training (azim 0=front, 90=right, 180=back, 270=left)
+CANONICAL_CAMERA_ANGLE_X = 0.3490658503988659
+CANONICAL_RADIUS = 3.1192049980163574
+CANONICAL_TRANSFORMS_4 = [
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, -CANONICAL_RADIUS], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    [[0.0, 0.0, 1.0, CANONICAL_RADIUS], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    [[-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, CANONICAL_RADIUS], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+    [[0.0, 0.0, -1.0, -CANONICAL_RADIUS], [-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+]
+PIXAL3D_GLB_ROT = np.array(
+    [[-1, 0, 0, 0], [0, 0, -1, 0], [0, -1, 0, 0], [0, 0, 0, 1]],
+    dtype=np.float64,
+)
+
+_SINGLE_PIPE: Optional[Pixal3DImageTo3DPipeline] = None
+_MV_PIPE: Optional[Pixal3DMVImageTo3DPipeline] = None
+_SHARED_DINO: Any = None
+_SHARED_NAF: Any = None
+_MOGE_MODEL: Any = None
+_ACTIVE_GPU_MODE: Optional[str] = None  # "single" or "mv"
+_MODEL_DIR: Optional[str] = None
+_BOOT_METRICS: Dict[str, Any] = {}
+_JOBS_SERVED = 0
+
+
+def _find_runpod_cached_snapshot(repo_id: str) -> Optional[str]:
+    if "/" not in repo_id:
+        return None
+    org, name = repo_id.split("/", 1)
+    snaps_dir = os.path.join(MANAGED_HF_CACHE, f"models--{org}--{name}", "snapshots")
+    if os.path.isdir(snaps_dir):
+        entries = [
+            os.path.join(snaps_dir, d)
+            for d in sorted(os.listdir(snaps_dir))
+            if os.path.isdir(os.path.join(snaps_dir, d))
+        ]
+        if entries:
+            return entries[-1]
+    return None
+
+
+def _warm_dir_to_ram(dirs: List[str], skip_mv: bool = True) -> Dict[str, Any]:
+    t0 = time.time()
+    seen = set()
+    files: List[Tuple[str, int]] = []
+    for root_dir in dirs:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for dirpath, _, filenames in os.walk(root_dir, followlinks=True):
+            for fname in filenames:
+                if not fname.endswith((".safetensors", ".bin", ".pt", ".pth", ".json")):
+                    continue
+                if skip_mv and "_mv." in fname:
+                    continue
+                fpath = os.path.realpath(os.path.join(dirpath, fname))
+                if fpath in seen or not os.path.isfile(fpath):
+                    continue
+                seen.add(fpath)
+                try:
+                    sz = os.path.getsize(fpath)
+                except OSError:
+                    continue
+                if sz > 0:
+                    files.append((fpath, sz))
+
+    if not files:
+        return {"files": 0, "gb": 0.0, "sec": 0.0, "mb_per_s": 0.0}
+
+    files.sort(key=lambda x: x[1], reverse=True)
+    chunk_size = 16 * 1024 * 1024
+
+    def _read_file(path: str) -> int:
+        total = 0
+        with open(path, "rb") as fh:
+            while True:
+                buf = fh.read(chunk_size)
+                if not buf:
+                    break
+                total += len(buf)
+        return total
+
+    total_bytes = 0
+    with ThreadPoolExecutor(max_workers=WARM_READ_WORKERS) as pool:
+        for nbytes in pool.map(_read_file, [p for p, _ in files]):
+            total_bytes += nbytes
+
+    elapsed = max(0.01, time.time() - t0)
+    gb = round(total_bytes / (1024**3), 2)
+    mb_s = round((total_bytes / (1024**2)) / elapsed, 1)
+    print(f"[pixal3d] Parallel RAM warm-read: {len(files)} files, {gb} GB in {elapsed:.2f}s ({mb_s} MB/s)", flush=True)
+    return {"files": len(files), "gb": gb, "sec": round(elapsed, 2), "mb_per_s": mb_s}
+
+
+def _install_noop_rembg_patch() -> None:
+    if os.environ.get("DISABLE_REMBG", "1") != "1":
+        return
+
+    class _PassthroughRembg:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def to(self, device):
+            return self
+
+        def cuda(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def __call__(self, image: Image.Image) -> Image.Image:
+            return image.convert("RGBA")
+
+    for mod_name in ("pixal3d.pipelines.rembg", "trellis2.pipelines.rembg"):
+        try:
+            mod = __import__(mod_name, fromlist=["BiRefNet"])
+            mod.BiRefNet = _PassthroughRembg
+        except Exception:
+            pass
+    print("[pixal3d] Disabled BiRefNet rembg (external alpha cutout mode)", flush=True)
+
+
+def _resolve_model_dir() -> str:
+    global _MODEL_DIR
+    if _MODEL_DIR is not None:
+        return _MODEL_DIR
+    cached = _find_runpod_cached_snapshot(MODEL_ID)
+    if cached:
+        print(f"[pixal3d] Using RunPod Managed Cached Model at {cached}", flush=True)
+        _MODEL_DIR = cached
+    else:
+        _MODEL_DIR = snapshot_download(repo_id=MODEL_ID)
+    return _MODEL_DIR
+
+
+def _resolve_dinov3_src() -> str:
+    if DINOV3_LOCAL_DIR and os.path.isfile(os.path.join(DINOV3_LOCAL_DIR, "config.json")):
+        return DINOV3_LOCAL_DIR
+    return DINOV3_MODEL_ID
+
+
+def _get_shared_dino_and_naf(device: str = "cuda") -> Tuple[Any, Any]:
+    """Load ONE shared frozen DINOv3 + ONE shared frozen NAF across all 4 stages (saves ~3.5 GB VRAM)."""
+    global _SHARED_DINO, _SHARED_NAF
+    if _SHARED_DINO is None:
+        from transformers import DINOv3ViTModel
+
+        src = _resolve_dinov3_src()
+        print(f"[pixal3d] Loading shared frozen DINOv3 from {src} ...", flush=True)
+        dino = DINOv3ViTModel.from_pretrained(src)
+        dino.eval()
+        dino.requires_grad_(False)
+        dino.to(device)
+        _SHARED_DINO = dino
+    else:
+        _SHARED_DINO.to(device)
+
+    if _SHARED_NAF is None:
+        hub_root = os.path.join(os.environ["TORCH_HOME"], "hub")
+        local_naf_dir = None
+        if os.path.isdir(hub_root):
+            for entry in os.listdir(hub_root):
+                cand = os.path.join(hub_root, entry)
+                if entry.startswith("valeoai_NAF") and os.path.isfile(os.path.join(cand, "hubconf.py")):
+                    local_naf_dir = cand
+                    break
+        if local_naf_dir:
+            naf = torch.hub.load(local_naf_dir, "naf", source="local", pretrained=True, device=device, trust_repo=True)
+        else:
+            naf = torch.hub.load("valeoai/NAF", "naf", pretrained=True, device=device, trust_repo=True)
+        naf.eval()
+        naf.requires_grad_(False)
+        naf.to(device)
+        _SHARED_NAF = naf
+    else:
+        _SHARED_NAF.to(device)
+
+    return _SHARED_DINO, _SHARED_NAF
+
+
+def _attach_cond_extractors(pipe: Any, is_mv: bool, use_low_vram: bool) -> None:
+    from pixal3d.trainers.flow_matching.mixins.image_conditioned_proj import (
+        DinoV3ProjFeatureExtractor,
+        DinoV3ProjMultiViewFeatureExtractor,
+    )
+
+    dino_src = _resolve_dinov3_src()
+    shared_dino, shared_naf = _get_shared_dino_and_naf("cpu" if use_low_vram else "cuda")
+
+    # Temporarily intercept DINOv3ViTModel.from_pretrained so the 4 extractors reuse shared_dino instantly
+    import pixal3d.trainers.flow_matching.mixins.image_conditioned_proj as icp_mod
+
+    orig_from_pretrained = icp_mod.DINOv3ViTModel.from_pretrained
+    icp_mod.DINOv3ViTModel.from_pretrained = staticmethod(lambda *_a, **_kw: shared_dino)
+    try:
+        cls = DinoV3ProjMultiViewFeatureExtractor if is_mv else DinoV3ProjFeatureExtractor
+        extra = {"multiview_fusion": "average"} if is_mv else {}
+        cfgs = {
+            "ss": {"model_name": dino_src, "image_size": 512, "grid_resolution": 16, **extra},
+            "shape_512": {
+                "model_name": dino_src,
+                "image_size": 512,
+                "grid_resolution": 32,
+                "use_naf_upsample": True,
+                "naf_target_size": 512,
+                **extra,
+            },
+            "shape_1024": {
+                "model_name": dino_src,
+                "image_size": 1024,
+                "grid_resolution": 64,
+                "use_naf_upsample": True,
+                "naf_target_size": 512,
+                **extra,
+            },
+            "tex_1024": {
+                "model_name": dino_src,
+                "image_size": 1024,
+                "grid_resolution": 64,
+                "use_naf_upsample": True,
+                "naf_target_size": 1024,
+                **extra,
+            },
+        }
+        for key, cfg in cfgs.items():
+            ext = cls(**cfg)
+            ext.naf_model = shared_naf if cfg.get("use_naf_upsample") else None
+            ext.eval()
+            if not use_low_vram:
+                ext.cuda()
+            setattr(pipe, f"image_cond_model_{key}", ext)
+    finally:
+        icp_mod.DINOv3ViTModel.from_pretrained = orig_from_pretrained
+
+
+def _use_low_vram() -> bool:
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
+    force_low = os.environ.get("PIXAL3D_LOW_VRAM", "0") == "1"
+    return force_low or (vram_gb < 29.0)
+
+
+def get_single_pipeline() -> Pixal3DImageTo3DPipeline:
+    global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE, _BOOT_METRICS
+    low_vram = _use_low_vram()
+
+    # Offload MV pipeline from GPU if active so both never collide in 32 GB VRAM
+    if _MV_PIPE is not None and _ACTIVE_GPU_MODE == "mv":
+        _MV_PIPE.cpu()
+        torch.cuda.empty_cache()
+
+    if _SINGLE_PIPE is None:
+        t0 = time.time()
+        _install_noop_rembg_patch()
+        model_dir = _resolve_model_dir()
+        warm_dirs = [model_dir]
+        if os.path.isdir(DINOV3_LOCAL_DIR):
+            warm_dirs.append(DINOV3_LOCAL_DIR)
+        if os.path.isdir(MOGE2_LOCAL_DIR):
+            warm_dirs.append(MOGE2_LOCAL_DIR)
+        warm_stats = _warm_dir_to_ram(warm_dirs, skip_mv=True)
+
+        t_load = time.time()
+        pipe = Pixal3DImageTo3DPipeline.from_pretrained(model_dir)
+        _attach_cond_extractors(pipe, is_mv=False, use_low_vram=low_vram)
+        pipe.low_vram = low_vram
+        if low_vram:
+            pipe._device = torch.device("cuda")
+        else:
+            pipe.cuda()
+        _SINGLE_PIPE = pipe
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
+        _BOOT_METRICS = {
+            "warm_read": warm_stats,
+            "from_pretrained_sec": round(time.time() - t_load, 2),
+            "pipeline_boot_sec": round(time.time() - t0, 2),
+            "low_vram": low_vram,
+            "vram_gb": round(vram_gb, 1),
+        }
+        print(f"[pixal3d] Single-view pipeline ready in {_BOOT_METRICS['pipeline_boot_sec']}s (low_vram={low_vram})", flush=True)
+    elif not low_vram and _ACTIVE_GPU_MODE != "single":
+        _SINGLE_PIPE.cuda()
+        for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
+            getattr(_SINGLE_PIPE, f"image_cond_model_{k}").cuda()
+
+    _ACTIVE_GPU_MODE = "single"
+    return _SINGLE_PIPE
+
+
+def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
+    global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE
+    low_vram = _use_low_vram()
+
+    if _SINGLE_PIPE is not None and _ACTIVE_GPU_MODE == "single":
+        _SINGLE_PIPE.cpu()
+        torch.cuda.empty_cache()
+
+    if _MV_PIPE is None:
+        _install_noop_rembg_patch()
+        model_dir = _resolve_model_dir()
+        t0 = time.time()
+        pipe = Pixal3DMVImageTo3DPipeline.from_pretrained(model_dir, "pipeline_mv.json")
+        _attach_cond_extractors(pipe, is_mv=True, use_low_vram=low_vram)
+        pipe.low_vram = low_vram
+        if low_vram:
+            pipe._device = torch.device("cuda")
+        else:
+            pipe.cuda()
+        _MV_PIPE = pipe
+        print(f"[pixal3d] Multi-view pipeline ready in {time.time() - t0:.1f}s (low_vram={low_vram})", flush=True)
+    elif not low_vram and _ACTIVE_GPU_MODE != "mv":
+        _MV_PIPE.cuda()
+        for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
+            getattr(_MV_PIPE, f"image_cond_model_{k}").cuda()
+
+    _ACTIVE_GPU_MODE = "mv"
+    return _MV_PIPE
+
+
+def _estimate_camera_params(pil_rgba: Image.Image, manual_fov: float = -1.0) -> Dict[str, float]:
+    global _MOGE_MODEL
+    mesh_scale = 1.0
+    image_resolution = 512
+    extend_pixel = 0
+
+    def _dist_from_fov(cam_angle_x: float) -> float:
+        focal_len = 16.0 / math.tan(cam_angle_x / 2.0)
+        f_pixels = focal_len * image_resolution / 32.0
+        # grid_point [-1, 0, 0] rotated by [[1,0,0],[0,0,-1],[0,1,0]] / 2 = [-0.5, 0, 0]
+        xw, yw = -0.5 / mesh_scale, 0.0
+        x_ndc = (0.0 - extend_pixel) - (image_resolution / 2.0)
+        return float(f_pixels * xw / x_ndc - yw)
+
+    if manual_fov > 0:
+        cam_angle_x = float(manual_fov)
+    else:
+        from moge.model.v2 import MoGeModel
+
+        if _MOGE_MODEL is None:
+            moge_src = MOGE2_LOCAL_DIR if os.path.isdir(MOGE2_LOCAL_DIR) else MOGE2_MODEL_ID
+            _MOGE_MODEL = MoGeModel.from_pretrained(moge_src).eval()
+        _MOGE_MODEL.to("cuda")
+        rgb = pil_rgba.convert("RGB")
+        w, _ = rgb.size
+        img_np = np.array(rgb).astype(np.float32) / 255.0
+        img_t = torch.from_numpy(img_np).permute(2, 0, 1).to("cuda")
+        with torch.no_grad():
+            out = _MOGE_MODEL.infer(img_t)
+        intrinsics = out["intrinsics"].squeeze().cpu().numpy()
+        fx = float(intrinsics[0, 0]) * w
+        cam_angle_x = 2.0 * math.atan(w / (2.0 * fx))
+        _MOGE_MODEL.cpu()
+        torch.cuda.empty_cache()
+
+    return {
+        "camera_angle_x": cam_angle_x,
+        "distance": _dist_from_fov(cam_angle_x),
+        "mesh_scale": mesh_scale,
+    }
+
+
+def load_input_image(image_input: str) -> Image.Image:
+    if not image_input or not isinstance(image_input, str):
+        raise ValueError("Missing required image URL or base64 data URI")
+    if image_input.startswith(("http://", "https://")):
+        resp = requests.get(image_input, timeout=45)
+        resp.raise_for_status()
+        raw_bytes = resp.content
+    elif image_input.startswith("data:"):
+        _, b64_part = image_input.split(",", 1)
+        raw_bytes = base64.b64decode(b64_part)
+    else:
+        raw_bytes = base64.b64decode(image_input)
+
+    img = Image.open(io.BytesIO(raw_bytes))
+    img.load()
+    return img.convert("RGBA")
+
+
+def _to_cond_tensor(image: Image.Image, image_size: int) -> torch.Tensor:
+    im = image.convert("RGBA").resize((image_size, image_size), Image.Resampling.LANCZOS)
+    alpha = torch.tensor(np.array(im.getchannel(3)), dtype=torch.float32) / 255.0
+    rgb = torch.tensor(np.array(im.convert("RGB")), dtype=torch.float32).permute(2, 0, 1) / 255.0
+    return rgb * alpha.unsqueeze(0)
+
+
+def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optional[List[Any]] = None) -> Dict[str, Any]:
+    v_count = len(rgba_views)
+    if transforms_override and len(transforms_override) >= v_count:
+        mats = transforms_override[:v_count]
+    elif v_count == 2:
+        # Front (0 deg) + Back (180 deg)
+        mats = [CANONICAL_TRANSFORMS_4[0], CANONICAL_TRANSFORMS_4[2]]
+    elif v_count == 3:
+        mats = [CANONICAL_TRANSFORMS_4[0], CANONICAL_TRANSFORMS_4[1], CANONICAL_TRANSFORMS_4[3]]
+    else:
+        mats = CANONICAL_TRANSFORMS_4[:v_count]
+
+    transform_matrix = torch.tensor(mats, dtype=torch.float32)[None]
+    camera_angle_x = torch.tensor([CANONICAL_CAMERA_ANGLE_X] * v_count, dtype=torch.float32)[None]
+    camera_distance = torch.norm(transform_matrix[:, :, :3, 3], dim=-1)
+    images = {
+        sz: torch.stack([_to_cond_tensor(im, sz) for im in rgba_views], dim=0)[None]
+        for sz in (512, 1024)
+    }
+    return {
+        "images": images,
+        "camera_angle_x": camera_angle_x,
+        "camera_distance": camera_distance,
+        "transform_matrix": transform_matrix,
+        "mesh_scale": 1.0,
+        "view_names": [f"view_{i}" for i in range(v_count)],
+    }
+
+
+def export_glb_file(
+    mesh: Any,
+    grid_size: Any,
+    attr_layout: Any,
+    out_path: str,
+    decimation_target: int,
+    texture_size: int,
+    remesh: bool,
+    remesh_band: float,
+    remesh_project: float,
+) -> int:
+    glb = o_voxel.postprocess.to_glb(
+        vertices=mesh.vertices,
+        faces=mesh.faces,
+        attr_volume=mesh.attrs,
+        coords=mesh.coords,
+        attr_layout=attr_layout,
+        grid_size=grid_size,
+        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+        decimation_target=decimation_target,
+        texture_size=texture_size,
+        remesh=remesh,
+        remesh_band=remesh_band,
+        remesh_project=remesh_project,
+        use_tqdm=False,
+    )
+    glb.apply_transform(PIXAL3D_GLB_ROT)
+    glb.export(out_path, extension_webp=True)
+    return os.path.getsize(out_path)
+
+
+def encode_glb_inline(
+    mesh: Any,
+    grid_size: Any,
+    attr_layout: Any,
+    workdir: str,
+    decimation_target: int,
+    texture_size: int,
+    remesh: bool,
+    remesh_band: float,
+    remesh_project: float,
+) -> Tuple[str, int, int, int, int]:
+    attempts = [
+        (decimation_target, texture_size),
+        (min(decimation_target, 160_000), min(texture_size, 2048)),
+        (min(decimation_target, 120_000), min(texture_size, 1024)),
+    ]
+    last_gz = b""
+    last_raw_size = 0
+    used_dec = decimation_target
+    used_tex = texture_size
+
+    for idx, (dec, tex) in enumerate(attempts):
+        glb_path = os.path.join(workdir, f"model_{idx}.glb")
+        raw_size = export_glb_file(
+            mesh, grid_size, attr_layout, glb_path, dec, tex, remesh, remesh_band, remesh_project
+        )
+        with open(glb_path, "rb") as f:
+            gz_bytes = gzip.compress(f.read(), compresslevel=6)
+        last_gz = gz_bytes
+        last_raw_size = raw_size
+        used_dec = dec
+        used_tex = tex
+        if len(gz_bytes) <= MAX_INLINE_GZIP_BYTES:
+            break
+
+    return (
+        base64.b64encode(last_gz).decode("ascii"),
+        last_raw_size,
+        len(last_gz),
+        used_dec,
+        used_tex,
+    )
+
+
+def handler(job: Dict[str, Any]) -> Dict[str, Any]:
+    global _JOBS_SERVED
+    t_start = time.time()
+    inp = job.get("input") or {}
+    job_id = job.get("id") or uuid.uuid4().hex
+    _JOBS_SERVED += 1
+    is_first_job = _JOBS_SERVED == 1
+
+    if inp.get("warmup_only"):
+        get_single_pipeline()
+        return {
+            "ok": True,
+            "engine": "pixal3d",
+            "warmed": True,
+            "is_first_job": is_first_job,
+            "boot_metrics": _BOOT_METRICS,
+            "elapsed_sec": round(time.time() - t_start, 2),
+        }
+
+    pipeline_type = str(inp.get("pipeline_type") or "1536_cascade")
+    if pipeline_type not in VALID_PIPELINE_TYPES:
+        pipeline_type = "1536_cascade"
+
+    randomize_seed = bool(inp.get("randomize_seed", True))
+    seed = random.randint(0, 2**31 - 1) if randomize_seed or inp.get("seed") is None else int(inp["seed"])
+    texture_size = max(512, min(4096, int(inp.get("texture_size", 2048))))
+    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 160_000))))
+    remesh = bool(inp.get("remesh", True))
+    remesh_band = float(inp.get("remesh_band", 1))
+    remesh_project = float(inp.get("remesh_project", 0))
+    manual_fov = float(inp.get("manual_fov", -1.0))
+    max_num_tokens = int(inp.get("max_num_tokens", 49152))
+
+    steps_default = int(inp.get("steps", 12))
+    ss_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
+    shape_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.5, "rescale_t": 3.0}
+    tex_params = {"steps": steps_default, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
+    if isinstance(inp.get("sparse_structure_sampler_params"), dict):
+        ss_params.update(inp["sparse_structure_sampler_params"])
+    if isinstance(inp.get("shape_slat_sampler_params"), dict):
+        shape_params.update(inp["shape_slat_sampler_params"])
+    if isinstance(inp.get("tex_slat_sampler_params"), dict):
+        tex_params.update(inp["tex_slat_sampler_params"])
+
+    views_input = inp.get("views")
+    is_mv = isinstance(views_input, list) and len(views_input) >= 2
+
+    workdir = tempfile.mkdtemp(prefix=f"pixal3d_{job_id}_")
+    try:
+        t_gen = time.time()
+        torch.manual_seed(seed)
+
+        if is_mv:
+            rgba_views = [load_input_image(v) for v in views_input[:4]]
+            mv_bundle = _build_mv_bundle(rgba_views, inp.get("transforms"))
+            pipeline = get_mv_pipeline()
+            try:
+                with torch.inference_mode():
+                    mesh_list, (_, _, grid_res) = pipeline.run_mv(
+                        mv_bundle,
+                        seed=seed,
+                        sparse_structure_sampler_params=ss_params,
+                        shape_slat_sampler_params=shape_params,
+                        tex_slat_sampler_params=tex_params,
+                        return_latent=True,
+                        pipeline_type=pipeline_type,
+                        max_num_tokens=max_num_tokens,
+                    )
+                    mesh = mesh_list[0]
+            except torch.cuda.OutOfMemoryError:
+                gc.collect()
+                torch.cuda.empty_cache()
+                pipeline.low_vram = True
+                pipeline.cpu()
+                pipeline._device = torch.device("cuda")
+                torch.cuda.empty_cache()
+                with torch.inference_mode():
+                    mesh_list, (_, _, grid_res) = pipeline.run_mv(
+                        mv_bundle,
+                        seed=seed,
+                        sparse_structure_sampler_params=ss_params,
+                        shape_slat_sampler_params=shape_params,
+                        tex_slat_sampler_params=tex_params,
+                        return_latent=True,
+                        pipeline_type=pipeline_type,
+                        max_num_tokens=max_num_tokens,
+                    )
+                    mesh = mesh_list[0]
+        else:
+            raw_img = load_input_image(inp.get("image", ""))
+            pipeline = get_single_pipeline()
+            img_prep = pipeline.preprocess_image(raw_img)
+            camera_params = _estimate_camera_params(img_prep, manual_fov=manual_fov)
+            try:
+                with torch.inference_mode():
+                    mesh_list, (_, _, grid_res) = pipeline.run(
+                        img_prep,
+                        camera_params=camera_params,
+                        seed=seed,
+                        sparse_structure_sampler_params=ss_params,
+                        shape_slat_sampler_params=shape_params,
+                        tex_slat_sampler_params=tex_params,
+                        preprocess_image=False,
+                        return_latent=True,
+                        pipeline_type=pipeline_type,
+                        max_num_tokens=max_num_tokens,
+                    )
+                    mesh = mesh_list[0]
+            except torch.cuda.OutOfMemoryError:
+                gc.collect()
+                torch.cuda.empty_cache()
+                pipeline.low_vram = True
+                pipeline.cpu()
+                pipeline._device = torch.device("cuda")
+                torch.cuda.empty_cache()
+                with torch.inference_mode():
+                    mesh_list, (_, _, grid_res) = pipeline.run(
+                        img_prep,
+                        camera_params=camera_params,
+                        seed=seed,
+                        sparse_structure_sampler_params=ss_params,
+                        shape_slat_sampler_params=shape_params,
+                        tex_slat_sampler_params=tex_params,
+                        preprocess_image=False,
+                        return_latent=True,
+                        pipeline_type=pipeline_type,
+                        max_num_tokens=max_num_tokens,
+                    )
+                    mesh = mesh_list[0]
+
+        gen_sec = round(time.time() - t_gen, 2)
+        t_exp = time.time()
+        glb_gz_b64, raw_size, gz_size, used_dec, used_tex = encode_glb_inline(
+            mesh,
+            grid_res,
+            pipeline.pbr_attr_layout,
+            workdir,
+            decimation_target,
+            texture_size,
+            remesh,
+            remesh_band,
+            remesh_project,
+        )
+        return {
+            "glb_gz_base64": glb_gz_b64,
+            "engine": "pixal3d_mv" if is_mv else "pixal3d",
+            "seed": seed,
+            "pipeline_type": pipeline_type,
+            "glb_bytes": raw_size,
+            "gz_bytes": gz_size,
+            "decimation_target": used_dec,
+            "texture_size": used_tex,
+            "gen_sec": gen_sec,
+            "export_sec": round(time.time() - t_exp, 2),
+            "total_sec": round(time.time() - t_start, 2),
+            "is_first_job": is_first_job,
+            "boot_metrics": _BOOT_METRICS,
+        }
+    finally:
+        try:
+            del mesh_list
+            del mesh
+        except Exception:
+            pass
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        try:
+            import shutil
+
+            shutil.rmtree(workdir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
+        get_single_pipeline()
+    runpod.serverless.start({"handler": handler})
