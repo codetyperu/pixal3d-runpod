@@ -50,29 +50,29 @@ RUN python3 -m pip install \
     torch==2.8.0 torchvision==0.23.0 \
     --index-url https://download.pytorch.org/whl/cu128
 
-# Core Python dependencies for Pixal3D + TRELLIS.2 + MoGe-2 + RunPod Serverless
+# Core Python dependencies for Pixal3D + TRELLIS.2 + MoGe-2 + Runpod Serverless
 RUN python3 -m pip install \
     "numpy<2" \
-    pillow==12.0.0 \
-    imageio==2.37.2 \
-    imageio-ffmpeg==0.6.0 \
-    tqdm==4.67.1 \
-    easydict==1.13 \
-    opencv-python-headless==4.12.0.88 \
+    "opencv-python-headless<4.12" \
+    pillow \
+    imageio \
+    imageio-ffmpeg \
+    tqdm \
+    easydict \
     ninja \
-    trimesh==4.10.1 \
-    transformers==4.57.3 \
-    diffusers==0.37.1 \
-    accelerate==1.13.0 \
+    trimesh \
+    "transformers>=4.56.0,<5.0.0" \
+    "diffusers>=0.30.0,<1.0.0" \
+    "accelerate>=1.0.0,<2.0.0" \
+    "huggingface_hub>=0.34.0,<1.0.0" \
     safetensors \
-    huggingface_hub \
     hf_transfer \
     pandas \
     lpips \
-    zstandard==0.25.0 \
-    kornia==0.8.2 \
-    timm==1.0.22 \
-    plyfile==1.1.3 \
+    zstandard \
+    kornia \
+    timm \
+    plyfile \
     scipy \
     scikit-image \
     einops \
@@ -83,7 +83,7 @@ RUN python3 -m pip install \
     requests
 
 # Prebuilt utils3d wheel required by Pixal3D + MoGe helper packages (--no-deps to protect torch/numpy)
-RUN python3 -m pip install \
+RUN python3 -m pip install "numpy<2" \
     "https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl" \
     && python3 -m pip install --no-deps \
     "git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37" \
@@ -93,7 +93,7 @@ RUN python3 -m pip install \
 
 # Prebuilt FlashAttention 2.8.3 + Prebuilt NATTEN 0.21.1 wheels matching PyTorch 2.8 cu128 (zero source compile!)
 RUN ABI=$(python3 -c "import torch; print('TRUE' if torch._C._GLIBCXX_USE_CXX11_ABI else 'FALSE')") \
-    && python3 -m pip install \
+    && python3 -m pip install --no-deps \
        "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3%2Bcu12torch2.8cxx11abi${ABI}-cp310-cp310-linux_x86_64.whl" \
        "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.1/natten-0.21.1%2Btorch280cu128-cp310-cp310-linux_x86_64.whl"
 
