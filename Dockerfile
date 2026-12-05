@@ -97,33 +97,32 @@ RUN ABI=$(python3 -c "import torch; print('TRUE' if torch._C._GLIBCXX_USE_CXX11_
        "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3%2Bcu12torch2.8cxx11abi${ABI}-cp310-cp310-linux_x86_64.whl" \
        "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.1/natten-0.21.1%2Btorch280cu128-cp310-cp310-linux_x86_64.whl"
 
-# Fetch TRELLIS.2, Pixal3D, and Eigen (via GitHub mirror — avoids gitlab.com throttling/blocks)
+# Clone TRELLIS.2, Pixal3D, and Eigen from GitHub with --depth 1 (avoids gitlab.com blocks)
 WORKDIR /opt
-RUN mkdir -p /opt/TRELLIS.2 /opt/Pixal3D /opt/eigen \
-    && curl -fsSL --retry 3 --max-time 120 https://codeload.github.com/microsoft/TRELLIS.2/tar.gz/refs/heads/main | tar -xz -C /opt/TRELLIS.2 --strip-components=1 \
-    && curl -fsSL --retry 3 --max-time 120 https://codeload.github.com/TencentARC/Pixal3D/tar.gz/refs/heads/master | tar -xz -C /opt/Pixal3D --strip-components=1 \
-    && curl -fsSL --retry 3 --max-time 120 https://codeload.github.com/sailfishos-mirror/eigen/tar.gz/21e4582d1739107337a03460c81412981130373e | tar -xz -C /opt/eigen --strip-components=1 \
+RUN git clone --depth 1 -b main https://github.com/microsoft/TRELLIS.2.git /opt/TRELLIS.2 \
+    && git clone --depth 1 -b master https://github.com/TencentARC/Pixal3D.git /opt/Pixal3D \
+    && git clone --depth 1 https://github.com/sailfishos-mirror/eigen.git /opt/eigen \
     && rm -rf /opt/TRELLIS.2/o-voxel/third_party/eigen \
     && cp -r /opt/eigen /opt/TRELLIS.2/o-voxel/third_party/eigen
 
-# Pre-compile CUDA extensions specifically for RTX 5090 (sm_120) using GitHub codeload tarballs
-RUN mkdir -p /tmp/extensions/nvdiffrast /tmp/extensions/nvdiffrec /tmp/extensions/CuMesh /tmp/extensions/FlexGEMM \
-    && curl -fsSL --retry 3 --max-time 90 https://codeload.github.com/NVlabs/nvdiffrast/tar.gz/refs/tags/v0.4.0 | tar -xz -C /tmp/extensions/nvdiffrast --strip-components=1 \
+# Pre-compile CUDA extensions specifically for RTX 5090 (sm_120)
+RUN mkdir -p /tmp/extensions \
+    && git clone --depth 1 -b v0.4.0 https://github.com/NVlabs/nvdiffrast.git /tmp/extensions/nvdiffrast \
     && MAX_JOBS=4 python3 -m pip install --no-build-isolation /tmp/extensions/nvdiffrast \
-    && curl -fsSL --retry 3 --max-time 90 https://codeload.github.com/JeffreyXiang/nvdiffrec/tar.gz/refs/heads/renderutils | tar -xz -C /tmp/extensions/nvdiffrec --strip-components=1 \
+    && git clone --depth 1 -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/extensions/nvdiffrec \
     && MAX_JOBS=4 python3 -m pip install --no-build-isolation /tmp/extensions/nvdiffrec \
-    && curl -fsSL --retry 3 --max-time 90 https://codeload.github.com/JeffreyXiang/CuMesh/tar.gz/refs/heads/main | tar -xz -C /tmp/extensions/CuMesh --strip-components=1 \
-    && rm -rf /tmp/extensions/CuMesh/third_party/cubvh && mkdir -p /tmp/extensions/CuMesh/third_party/cubvh \
-    && curl -fsSL --retry 3 --max-time 90 https://codeload.github.com/JeffreyXiang/cubvh/tar.gz/refs/heads/trellis.2 | tar -xz -C /tmp/extensions/CuMesh/third_party/cubvh --strip-components=1 \
+    && git clone --depth 1 https://github.com/JeffreyXiang/CuMesh.git /tmp/extensions/CuMesh \
+    && rm -rf /tmp/extensions/CuMesh/third_party/cubvh \
+    && git clone --depth 1 -b trellis.2 https://github.com/JeffreyXiang/cubvh.git /tmp/extensions/CuMesh/third_party/cubvh \
     && rm -rf /tmp/extensions/CuMesh/third_party/cubvh/third_party/eigen \
     && cp -r /opt/eigen /tmp/extensions/CuMesh/third_party/cubvh/third_party/eigen \
     && MAX_JOBS=4 python3 -m pip install --no-build-isolation /tmp/extensions/CuMesh \
-    && curl -fsSL --retry 3 --max-time 90 https://codeload.github.com/JeffreyXiang/FlexGEMM/tar.gz/refs/heads/main | tar -xz -C /tmp/extensions/FlexGEMM --strip-components=1 \
+    && git clone --depth 1 https://github.com/JeffreyXiang/FlexGEMM.git /tmp/extensions/FlexGEMM \
     && MAX_JOBS=4 python3 -m pip install --no-build-isolation /tmp/extensions/FlexGEMM \
     && MAX_JOBS=4 python3 -m pip install --no-build-isolation /opt/TRELLIS.2/o-voxel \
     && rm -rf /tmp/extensions /opt/eigen
 
-ENV PYTHONPATH="/opt/Pixal3D:/opt/TRELLIS.2:${PYTHONPATH}"
+ENV PYTHONPATH="/opt/Pixal3D:/opt/TRELLIS.2"
 
 # Bake small helper models (DINOv3 1.15 GB + MoGe-2 1.3 GB + valeoai/NAF ~15 MB) so cold starts have ZERO GitHub/HF fetches
 RUN mkdir -p /opt/models/torch \
