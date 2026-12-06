@@ -807,6 +807,17 @@ def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optiona
     }
 
 
+def _is_cuda_oom(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    msg = str(exc).lower()
+    return (
+        "out of memory" in msg
+        or "cuda_error_out_of_memory" in msg
+        or ("cumesh" in msg and "error code: 2" in msg)
+    )
+
+
 def export_glb_file(
     mesh: Any,
     grid_size: Any,
@@ -825,7 +836,7 @@ def export_glb_file(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    def _run_to_glb() -> Any:
+    def _run_to_glb(dec: int, tex: int) -> Any:
         return o_voxel.postprocess.to_glb(
             vertices=mesh.vertices,
             faces=mesh.faces,
@@ -834,8 +845,8 @@ def export_glb_file(
             attr_layout=attr_layout,
             grid_size=grid_size,
             aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-            decimation_target=decimation_target,
-            texture_size=texture_size,
+            decimation_target=dec,
+            texture_size=tex,
             remesh=remesh,
             remesh_band=remesh_band,
             remesh_project=remesh_project,
@@ -843,20 +854,41 @@ def export_glb_file(
         )
 
     try:
-        glb = _run_to_glb()
-    except torch.cuda.OutOfMemoryError:
-        print("[pixal3d] Freeing pipeline VRAM temporarily for 4K/high-poly GLB bake...", flush=True)
-        offloaded = False
-        if active_pipe is not None and not getattr(active_pipe, "low_vram", True):
+        glb = _run_to_glb(decimation_target, texture_size)
+    except Exception as exc:
+        if not _is_cuda_oom(exc):
+            raise
+        print(
+            f"[pixal3d] CUDA/CuMesh OOM during GLB bake ({type(exc).__name__}): freeing pipeline VRAM and retrying...",
+            flush=True,
+        )
+        should_restore = active_pipe is not None and not getattr(active_pipe, "low_vram", True)
+        if active_pipe is not None:
             active_pipe.cpu()
             _offload_cond_extractors(active_pipe)
-            offloaded = True
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
         try:
-            glb = _run_to_glb()
+            try:
+                glb = _run_to_glb(decimation_target, texture_size)
+            except Exception as exc2:
+                if not _is_cuda_oom(exc2):
+                    raise
+                safe_dec = min(decimation_target, 200_000)
+                safe_tex = min(texture_size, 2048)
+                print(
+                    f"[pixal3d] Second OOM during GLB bake; retrying with decimation={safe_dec}, tex={safe_tex}...",
+                    flush=True,
+                )
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+                glb = _run_to_glb(safe_dec, safe_tex)
         finally:
-            if offloaded and active_pipe is not None:
+            if should_restore and active_pipe is not None:
                 active_pipe.cuda()
                 for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
                     ext = getattr(active_pipe, f"image_cond_model_{k}", None)
@@ -911,6 +943,7 @@ def encode_glb_inline(
     remesh: bool,
     remesh_band: float,
     remesh_project: float,
+    active_pipe: Any = None,
     front_hi_rgba: Optional[Image.Image] = None,
     front_camera_params: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, int, int, int, int]:
@@ -936,6 +969,7 @@ def encode_glb_inline(
             remesh,
             remesh_band,
             remesh_project,
+            active_pipe=active_pipe,
             front_hi_rgba=front_hi_rgba,
             front_camera_params=front_camera_params,
         )
@@ -1038,7 +1072,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                         max_num_tokens=max_num_tokens,
                     )
                     mesh = mesh_list[0]
-            except torch.cuda.OutOfMemoryError:
+            except Exception as exc:
+                if not _is_cuda_oom(exc):
+                    raise
                 gc.collect()
                 torch.cuda.empty_cache()
                 pipeline.low_vram = True
@@ -1081,7 +1117,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                         max_num_tokens=max_num_tokens,
                     )
                     mesh = mesh_list[0]
-            except torch.cuda.OutOfMemoryError:
+            except Exception as exc:
+                if not _is_cuda_oom(exc):
+                    raise
                 gc.collect()
                 torch.cuda.empty_cache()
                 pipeline.low_vram = True
@@ -1154,6 +1192,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             remesh,
             remesh_band,
             remesh_project,
+            active_pipe=pipeline,
             front_hi_rgba=front_hi_rgba,
             front_camera_params=front_camera_params,
         )
