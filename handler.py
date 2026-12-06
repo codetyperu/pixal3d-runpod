@@ -575,6 +575,209 @@ def _to_cond_tensor(image: Image.Image, image_size: int) -> torch.Tensor:
     return rgb * alpha.unsqueeze(0)
 
 
+def _prepare_aligned_hi_rgba(raw_img: Image.Image, target_res: int = 2048) -> Optional[Image.Image]:
+    """
+    Produces a high-resolution (2048x2048) unpremultiplied RGBA crop aligned 1:1 in NDC space
+    with Pixal3DImageTo3DPipeline.preprocess_image's exact alpha>0.8 bounding box.
+    """
+    try:
+        rgba = raw_img.convert("RGBA")
+        w_orig, h_orig = rgba.size
+        max_size = max(w_orig, h_orig)
+        if max_size < 32:
+            return None
+        scale = min(1.0, 1024.0 / float(max_size))
+        im1024 = (
+            rgba.resize((int(w_orig * scale), int(h_orig * scale)), Image.Resampling.LANCZOS)
+            if scale < 1.0
+            else rgba
+        )
+        alpha1024 = np.array(im1024)[:, :, 3]
+        fg = np.argwhere(alpha1024 > 0.8 * 255)
+        if fg.size == 0:
+            return None
+        bx0, by0 = int(np.min(fg[:, 1])), int(np.min(fg[:, 0]))
+        bx1, by1 = int(np.max(fg[:, 1])), int(np.max(fg[:, 0]))
+        cx, cy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+        size1024 = int(max(bx1 - bx0, by1 - by0) * 1.1)
+        half1024 = size1024 // 2
+        if half1024 <= 4:
+            return None
+        left_hi = int(round((cx - half1024) / scale))
+        top_hi = int(round((cy - half1024) / scale))
+        right_hi = int(round((cx + half1024) / scale))
+        bottom_hi = int(round((cy + half1024) / scale))
+        cropped = rgba.crop((left_hi, top_hi, right_hi, bottom_hi))
+        return cropped.resize((target_res, target_res), Image.Resampling.LANCZOS)
+    except Exception as exc:
+        print(f"[pixal3d] Warning: _prepare_aligned_hi_rgba skipped: {exc}", flush=True)
+        return None
+
+
+def _smoothstep_tensor(edge0: float, edge1: float, x: torch.Tensor) -> torch.Tensor:
+    t = ((x - edge0) / max(1e-6, edge1 - edge0)).clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+@torch.no_grad()
+def _enhance_front_texture_gpu(
+    glb: Any,
+    hi_rgba: Optional[Image.Image],
+    camera_params: Optional[Dict[str, float]],
+) -> None:
+    """
+    Projects sharp 2K photographic detail (eyes, pupils, sclera, teeth, fine outfit patterns)
+    onto camera-visible front surfaces with Z-buffer occlusion, soft depth-shadow penumbra,
+    global 3D albedo white-balance harmonization, and smooth grazing-angle feathering.
+    """
+    if hi_rgba is None or not camera_params:
+        return
+    try:
+        import cv2
+        import nvdiffrast.torch as dr
+        import torch.nn.functional as F
+
+        vis = getattr(glb, "visual", None)
+        mat = getattr(vis, "material", None)
+        base_pil = getattr(mat, "baseColorTexture", None)
+        uv_np = getattr(vis, "uv", None)
+        if base_pil is None or uv_np is None:
+            return
+
+        t0 = time.time()
+        proj_res = 2048
+        rgba_im = hi_rgba.convert("RGBA").resize((proj_res, proj_res), Image.Resampling.LANCZOS)
+        rgba_np = np.array(rgba_im, dtype=np.float32) / 255.0
+        photo_rgb = torch.from_numpy(rgba_np[..., :3]).permute(2, 0, 1).unsqueeze(0).cuda()
+        alpha_t = torch.from_numpy(rgba_np[..., 3]).unsqueeze(0).unsqueeze(0).cuda()
+
+        eroded_a = alpha_t
+        for _ in range(4):
+            eroded_a = -F.max_pool2d(-eroded_a, kernel_size=3, stride=1, padding=1)
+
+        # Post-PIXAL3D_GLB_ROT vertices are (-mx, my, -mz) relative to Pixal3D mesh space
+        verts = torch.from_numpy(np.asarray(glb.vertices, dtype=np.float32)).cuda()
+        nrms = torch.from_numpy(np.asarray(glb.vertex_normals, dtype=np.float32)).cuda()
+        faces = torch.from_numpy(np.asarray(glb.faces, dtype=np.int32)).cuda()
+        uvs = torch.from_numpy(np.asarray(uv_np, dtype=np.float32)).cuda()
+
+        mx, my, mz = -verts[:, 0], verts[:, 1], -verts[:, 2]
+        nx, ny, nz = -nrms[:, 0], nrms[:, 1], -nrms[:, 2]
+
+        cam_angle_x = float(camera_params["camera_angle_x"])
+        cam_dist = float(camera_params["distance"])
+        tan_half = math.tan(cam_angle_x / 2.0)
+
+        depth = (cam_dist - mz).clamp(min=0.05)
+        u_cam = 0.5 + mx / (2.0 * depth * tan_half)
+        v_cam = 0.5 - my / (2.0 * depth * tan_half)
+
+        near = max(0.05, cam_dist - 0.85)
+        far = cam_dist + 0.85
+        z_ndc = 2.0 * (depth - near) / (far - near) - 1.0
+        cam_clip = (
+            torch.stack(
+                [(u_cam * 2.0 - 1.0) * depth, (v_cam * 2.0 - 1.0) * depth, z_ndc * depth, depth],
+                dim=-1,
+            )
+            .unsqueeze(0)
+            .contiguous()
+        )
+
+        ctx = dr.RasterizeCudaContext()
+        rast_cam, _ = dr.rasterize(ctx, cam_clip, faces, [proj_res, proj_res])
+        cam_hit = rast_cam[0, ..., 3] > 0
+        zbuf = dr.interpolate(depth.unsqueeze(0).unsqueeze(-1).contiguous(), rast_cam, faces)[0][0, ..., 0]
+
+        z_min_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, 1e9)).unsqueeze(0).unsqueeze(0)
+        z_max_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, -1e9)).unsqueeze(0).unsqueeze(0)
+        z_min = -F.max_pool2d(-z_min_src, kernel_size=3, stride=1, padding=1)
+        z_max = F.max_pool2d(z_max_src, kernel_size=3, stride=1, padding=1)
+        jump = torch.where(z_max > -1e8, (z_max - z_min).clamp(min=0.0), torch.zeros_like(z_min))
+        smooth_edge_w = 1.0 - _smoothstep_tensor(0.012, 0.032, jump)
+        for _ in range(5):
+            smooth_edge_w = F.avg_pool2d(smooth_edge_w, kernel_size=3, stride=1, padding=1)
+
+        base_np = np.array(base_pil.convert("RGBA"), dtype=np.uint8)
+        tex_h, tex_w = base_np.shape[:2]
+
+        # o_voxel flipped uv_v = 1 - out_uv_v for trimesh GLB export, so 1 - uv_v matches row 0 at top
+        uv_u = uvs[:, 0:1]
+        uv_v_row = 1.0 - uvs[:, 1:2]
+        uv_clip = (
+            torch.cat([uv_u * 2.0 - 1.0, uv_v_row * 2.0 - 1.0, torch.zeros_like(uv_u), torch.ones_like(uv_u)], dim=-1)
+            .unsqueeze(0)
+            .contiguous()
+        )
+
+        rast_uv = torch.zeros((1, tex_h, tex_w, 4), device="cuda", dtype=torch.float32)
+        for i in range(0, faces.shape[0], 100000):
+            rc, _ = dr.rasterize(ctx, uv_clip, faces[i : i + 100000], [tex_h, tex_w])
+            mc = rc[..., 3:4] > 0
+            rc[..., 3:4] += i
+            rast_uv = torch.where(mc, rc, rast_uv)
+        uv_mask = rast_uv[0, ..., 3] > 0
+
+        v_attrs = torch.stack([mx, my, mz, nx, ny, nz], dim=-1).unsqueeze(0).contiguous()
+        interp_all = dr.interpolate(v_attrs, rast_uv, faces)[0][0]
+        valid = interp_all[uv_mask]
+
+        pmx, pmy, pmz = valid[:, 0], valid[:, 1], valid[:, 2]
+        p_nrm = F.normalize(valid[:, 3:6], dim=-1)
+        ray_dir = F.normalize(torch.stack([-pmx, -pmy, cam_dist - pmz], dim=-1), dim=-1)
+        cos_theta = (p_nrm * ray_dir).sum(dim=-1)
+
+        front_cand = cos_theta > 0.25
+        if int(front_cand.sum().item()) < 64:
+            return
+
+        p_depth = (cam_dist - pmz[front_cand]).clamp(min=0.05)
+        pu = 0.5 + pmx[front_cand] / (2.0 * p_depth * tan_half)
+        pv = 0.5 - pmy[front_cand] / (2.0 * p_depth * tan_half)
+        grid = torch.stack([pu * 2.0 - 1.0, pv * 2.0 - 1.0], dim=-1).view(1, -1, 1, 2)
+
+        packed_2d = torch.cat([photo_rgb, eroded_a, smooth_edge_w], dim=1)
+        sampled = F.grid_sample(packed_2d, grid, mode="bilinear", align_corners=False, padding_mode="border")[0, :, :, 0].T
+        sampled_zmin = F.grid_sample(z_min, grid, mode="nearest", align_corners=False, padding_mode="border")[0, 0, :, 0]
+
+        s_rgb = sampled[:, :3].clamp(0.0, 1.0)
+        s_era = sampled[:, 3]
+        s_ew = sampled[:, 4]
+
+        z_diff = p_depth - sampled_zmin
+        w_vis = torch.where(z_diff > 0.011, torch.zeros_like(z_diff), 1.0 - _smoothstep_tensor(0.004, 0.011, z_diff))
+        w_alpha = _smoothstep_tensor(0.45, 0.95, s_era)
+        w_ang = _smoothstep_tensor(0.25, 0.62, cos_theta[front_cand])
+        in_bounds = (pu > 0.002) & (pu < 0.998) & (pv > 0.002) & (pv < 0.998)
+        w = torch.where(in_bounds, w_ang * w_alpha * s_ew * w_vis * 0.96, torch.zeros_like(w_ang))
+
+        base_rgb = torch.from_numpy(base_np[..., :3]).float().cuda() / 255.0
+        valid_base = base_rgb[uv_mask]
+
+        strong = w > 0.75
+        if int(strong.sum().item()) > 500:
+            mean_photo = s_rgb[strong].mean(dim=0)
+            mean_base = valid_base[front_cand][strong].mean(dim=0).clamp(min=0.05)
+            gain = (mean_photo / mean_base).clamp(0.82, 1.22)
+            base_rgb = (base_rgb * gain).clamp(0.0, 1.0)
+            valid_base = base_rgb[uv_mask]
+
+        cand_base = valid_base[front_cand]
+        valid_base[front_cand] = cand_base * (1.0 - w.unsqueeze(-1)) + s_rgb * w.unsqueeze(-1)
+        base_rgb[uv_mask] = valid_base
+
+        out_rgb_u8 = np.clip(base_rgb.cpu().numpy() * 255.0, 0, 255).astype(np.uint8)
+        mask_inv = (~uv_mask.cpu().numpy()).astype(np.uint8)
+        out_rgb_u8 = cv2.inpaint(out_rgb_u8, mask_inv, 3, cv2.INPAINT_TELEA)
+        mat.baseColorTexture = Image.fromarray(np.concatenate([out_rgb_u8, base_np[..., 3:4]], axis=-1))
+        print(
+            f"[pixal3d] Enhanced front 4K texture ({int((w > 0.05).sum().item())} texels) in {time.time() - t0:.2f}s",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[pixal3d] Warning: _enhance_front_texture_gpu skipped: {exc}", flush=True)
+
+
 def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optional[List[Any]] = None) -> Dict[str, Any]:
     v_count = len(rgba_views)
     if transforms_override and len(transforms_override) >= v_count:
@@ -615,6 +818,8 @@ def export_glb_file(
     remesh_band: float,
     remesh_project: float,
     active_pipe: Any = None,
+    front_hi_rgba: Optional[Image.Image] = None,
+    front_camera_params: Optional[Dict[str, float]] = None,
 ) -> int:
     gc.collect()
     if torch.cuda.is_available():
@@ -659,6 +864,8 @@ def export_glb_file(
                         ext.cuda()
 
     glb.apply_transform(PIXAL3D_GLB_ROT)
+    if front_hi_rgba is not None and front_camera_params is not None:
+        _enhance_front_texture_gpu(glb, front_hi_rgba, front_camera_params)
     glb.export(out_path, extension_webp=True)
     return os.path.getsize(out_path)
 
@@ -704,6 +911,8 @@ def encode_glb_inline(
     remesh: bool,
     remesh_band: float,
     remesh_project: float,
+    front_hi_rgba: Optional[Image.Image] = None,
+    front_camera_params: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, int, int, int, int]:
     attempts = [
         (decimation_target, texture_size),
@@ -718,7 +927,17 @@ def encode_glb_inline(
     for idx, (dec, tex) in enumerate(attempts):
         glb_path = os.path.join(workdir, f"model_{idx}.glb")
         raw_size = export_glb_file(
-            mesh, grid_size, attr_layout, glb_path, dec, tex, remesh, remesh_band, remesh_project
+            mesh,
+            grid_size,
+            attr_layout,
+            glb_path,
+            dec,
+            tex,
+            remesh,
+            remesh_band,
+            remesh_project,
+            front_hi_rgba=front_hi_rgba,
+            front_camera_params=front_camera_params,
         )
         with open(glb_path, "rb") as f:
             gz_bytes = gzip.compress(f.read(), compresslevel=6)
@@ -792,8 +1011,18 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         t_gen = time.time()
         torch.manual_seed(seed)
 
+        front_hi_rgba: Optional[Image.Image] = None
+        front_camera_params: Optional[Dict[str, float]] = None
+
         if is_mv:
             rgba_views = [load_input_image(v) for v in views_input[:4]]
+            if bool(inp.get("enhance_front_texture_mv", False)):
+                front_hi_rgba = rgba_views[0]
+                front_camera_params = {
+                    "camera_angle_x": CANONICAL_CAMERA_ANGLE_X,
+                    "distance": CANONICAL_RADIUS,
+                    "mesh_scale": 1.0,
+                }
             mv_bundle = _build_mv_bundle(rgba_views, inp.get("transforms"))
             pipeline = get_mv_pipeline()
             try:
@@ -834,6 +1063,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             pipeline = get_single_pipeline()
             img_prep = pipeline.preprocess_image(raw_img)
             camera_params = _estimate_camera_params(img_prep, manual_fov=manual_fov)
+            if bool(inp.get("enhance_front_texture", True)):
+                front_hi_rgba = _prepare_aligned_hi_rgba(raw_img, target_res=2048)
+                front_camera_params = camera_params
             try:
                 with torch.inference_mode():
                     mesh_list, (_, _, grid_res) = pipeline.run(
@@ -888,6 +1120,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 remesh_band,
                 remesh_project,
                 active_pipe=pipeline,
+                front_hi_rgba=front_hi_rgba,
+                front_camera_params=front_camera_params,
             )
             t_up = time.time()
             try:
@@ -920,6 +1154,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             remesh,
             remesh_band,
             remesh_project,
+            front_hi_rgba=front_hi_rgba,
+            front_camera_params=front_camera_params,
         )
         return {
             "glb_gz_base64": glb_gz_b64,
