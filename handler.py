@@ -614,25 +614,84 @@ def export_glb_file(
     remesh: bool,
     remesh_band: float,
     remesh_project: float,
+    active_pipe: Any = None,
 ) -> int:
-    glb = o_voxel.postprocess.to_glb(
-        vertices=mesh.vertices,
-        faces=mesh.faces,
-        attr_volume=mesh.attrs,
-        coords=mesh.coords,
-        attr_layout=attr_layout,
-        grid_size=grid_size,
-        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-        decimation_target=decimation_target,
-        texture_size=texture_size,
-        remesh=remesh,
-        remesh_band=remesh_band,
-        remesh_project=remesh_project,
-        use_tqdm=False,
-    )
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    def _run_to_glb() -> Any:
+        return o_voxel.postprocess.to_glb(
+            vertices=mesh.vertices,
+            faces=mesh.faces,
+            attr_volume=mesh.attrs,
+            coords=mesh.coords,
+            attr_layout=attr_layout,
+            grid_size=grid_size,
+            aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+            decimation_target=decimation_target,
+            texture_size=texture_size,
+            remesh=remesh,
+            remesh_band=remesh_band,
+            remesh_project=remesh_project,
+            use_tqdm=False,
+        )
+
+    try:
+        glb = _run_to_glb()
+    except torch.cuda.OutOfMemoryError:
+        print("[pixal3d] Freeing pipeline VRAM temporarily for 4K/high-poly GLB bake...", flush=True)
+        offloaded = False
+        if active_pipe is not None and not getattr(active_pipe, "low_vram", True):
+            active_pipe.cpu()
+            _offload_cond_extractors(active_pipe)
+            offloaded = True
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            glb = _run_to_glb()
+        finally:
+            if offloaded and active_pipe is not None:
+                active_pipe.cuda()
+                for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
+                    ext = getattr(active_pipe, f"image_cond_model_{k}", None)
+                    if ext is not None:
+                        ext.cuda()
+
     glb.apply_transform(PIXAL3D_GLB_ROT)
     glb.export(out_path, extension_webp=True)
     return os.path.getsize(out_path)
+
+
+def upload_glb_direct(glb_path: str, upload_url: str, public_glb_url: Optional[str] = None) -> str:
+    with open(glb_path, "rb") as fh:
+        payload = fh.read()
+
+    last_err: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.put(
+                upload_url,
+                data=payload,
+                headers={"Content-Type": "model/gltf-binary"},
+                timeout=90,
+            )
+            resp.raise_for_status()
+            try:
+                j = resp.json()
+                if isinstance(j, dict) and isinstance(j.get("downloadUrl"), str) and j["downloadUrl"]:
+                    return j["downloadUrl"]
+            except Exception:
+                pass
+            if public_glb_url:
+                return public_glb_url
+            return upload_url.split("?", 1)[0]
+        except Exception as exc:
+            last_err = exc
+            print(f"[pixal3d] Direct GLB upload attempt {attempt}/3 failed: {exc}", flush=True)
+            time.sleep(1.5 * attempt)
+
+    raise RuntimeError(f"Direct GLB upload failed after 3 attempts: {last_err}")
 
 
 def encode_glb_inline(
@@ -704,8 +763,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
     randomize_seed = bool(inp.get("randomize_seed", True))
     seed = random.randint(0, 2**31 - 1) if randomize_seed or inp.get("seed") is None else int(inp["seed"])
-    texture_size = max(512, min(4096, int(inp.get("texture_size", 2048))))
-    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 160_000))))
+    texture_size = max(512, min(4096, int(inp.get("texture_size", 4096))))
+    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 450_000))))
+    upload_url = str(inp.get("upload_url") or "").strip()
+    public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
     remesh_band = float(inp.get("remesh_band", 1))
     remesh_project = float(inp.get("remesh_project", 0))
@@ -813,6 +874,42 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
         gen_sec = round(time.time() - t_gen, 2)
         t_exp = time.time()
+
+        if upload_url:
+            glb_path = os.path.join(workdir, "model_hq.glb")
+            raw_size = export_glb_file(
+                mesh,
+                grid_res,
+                pipeline.pbr_attr_layout,
+                glb_path,
+                decimation_target,
+                texture_size,
+                remesh,
+                remesh_band,
+                remesh_project,
+                active_pipe=pipeline,
+            )
+            t_up = time.time()
+            try:
+                final_glb_url = upload_glb_direct(glb_path, upload_url, public_glb_url)
+                return {
+                    "glb_url": final_glb_url,
+                    "engine": "pixal3d_mv" if is_mv else "pixal3d",
+                    "seed": seed,
+                    "pipeline_type": pipeline_type,
+                    "glb_bytes": raw_size,
+                    "decimation_target": decimation_target,
+                    "texture_size": texture_size,
+                    "gen_sec": gen_sec,
+                    "export_sec": round(t_up - t_exp, 2),
+                    "upload_sec": round(time.time() - t_up, 2),
+                    "total_sec": round(time.time() - t_start, 2),
+                    "is_first_job": is_first_job,
+                    "boot_metrics": _BOOT_METRICS,
+                }
+            except Exception as up_err:
+                print(f"[pixal3d] Warning: direct upload failed, falling back to inline gzip: {up_err}", flush=True)
+
         glb_gz_b64, raw_size, gz_size, used_dec, used_tex = encode_glb_inline(
             mesh,
             grid_res,
