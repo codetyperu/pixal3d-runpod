@@ -530,13 +530,13 @@ def _install_sparse_structure_cleanup_patch() -> None:
             before_vox = int(arr.sum())
             for b in range(arr.shape[0]):
                 cleaned_b, _ = _clean_occupancy_grid_3d(
-                    arr[b], max_hole_area=0, min_component_voxels=8
+                    arr[b], max_hole_area=9, min_component_voxels=8
                 )
                 arr[b] = cleaned_b
-            removed_vox = before_vox - int(arr.sum())
+            delta_vox = int(arr.sum()) - before_vox
             decoded = torch.from_numpy(arr[:, None]).to(device=decoded.device, dtype=torch.bool)
             print(
-                f"[pixal3d] Stage-1 3D floating-dust cleanup (64^3): -{removed_vox} noise voxels in {(time.time() - t0) * 1000:.1f}ms",
+                f"[pixal3d] Stage-1 3D sparse pinhole+dust cleanup (64^3): {delta_vox:+d} voxels in {(time.time() - t0) * 1000:.1f}ms",
                 flush=True,
             )
         except Exception as exc:
@@ -874,8 +874,12 @@ def _enhance_front_texture_gpu(
         alpha_t = torch.from_numpy(rgba_np[..., 3]).unsqueeze(0).unsqueeze(0).cuda()
 
         eroded_a = alpha_t
-        for _ in range(4):
+        erode_iters = 12 if is_mv else 4
+        for _ in range(erode_iters):
             eroded_a = -F.max_pool2d(-eroded_a, kernel_size=3, stride=1, padding=1)
+        if is_mv:
+            for _ in range(3):
+                eroded_a = F.avg_pool2d(eroded_a, kernel_size=3, stride=1, padding=1)
 
         # Post-PIXAL3D_GLB_ROT vertices are (-mx, my, -mz) relative to Pixal3D mesh space
         verts = torch.from_numpy(np.asarray(glb.vertices, dtype=np.float32)).cuda()
@@ -949,8 +953,8 @@ def _enhance_front_texture_gpu(
         ray_dir = F.normalize(torch.stack([-pmx, -pmy, cam_dist - pmz], dim=-1), dim=-1)
         cos_theta = (p_nrm * ray_dir).sum(dim=-1)
 
-        cos_cut = 0.58 if is_mv else 0.38
-        ang_hi = 0.82 if is_mv else 0.70
+        cos_cut = 0.64 if is_mv else 0.38
+        ang_hi = 0.86 if is_mv else 0.70
         max_proj_w = 0.85 if is_mv else 0.95
 
         front_cand = cos_theta > cos_cut
@@ -1182,52 +1186,50 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
             y_top, y_bot = int(ys0.min()), int(ys0.max())
             h = y_bot - y_top + 1
             if h >= 128:
-                y_u0 = y_top + int(round(0.05 * h))
-                y_u1 = y_top + int(round(0.35 * h))
-                xs0_top = np.where(a0[y_u0 : y_u1 + 1])[1]
-                xs1_top = np.where(a1[y_u0 : y_u1 + 1])[1]
-                xs3_top = np.where(a3[y_u0 : y_u1 + 1])[1]
-                if xs0_top.size > 0 and xs1_top.size > 0 and xs3_top.size > 0:
-                    w0_top = int(xs0_top.max() - xs0_top.min() + 1)
-                    w1_top = int(xs1_top.max() - xs1_top.min() + 1)
-                    w3_top = int(xs3_top.max() - xs3_top.min() + 1)
-                    w1_full = int(xs1_full.max() - xs1_full.min() + 1)
-                    w3_full = int(xs3_full.max() - xs3_full.min() + 1)
-                    cx1_top = 0.5 * float(xs1_top.min() + xs1_top.max())
-                    cx3_top = 0.5 * float(xs3_top.min() + xs3_top.max())
-                    center = W_C / 2.0
-                    d1, d3 = center - cx1_top, center - cx3_top
+                y_u0 = y_top + int(round(0.06 * h))
+                y_u1 = y_top + int(round(0.22 * h))
+                d1_rows: List[float] = []
+                d3_rows: List[float] = []
+                center = W_C / 2.0
+                for y in range(y_u0, min(W_C, y_u1 + 1)):
+                    x0 = np.where(a0[y])[0]
+                    x1 = np.where(a1[y])[0]
+                    x3 = np.where(a3[y])[0]
+                    if x0.size < 32 or x1.size < 32 or x3.size < 32:
+                        continue
+                    w0_r = int(x0[-1] - x0[0] + 1)
+                    w1_r = int(x1[-1] - x1[0] + 1)
+                    w3_r = int(x3[-1] - x3[0] + 1)
+                    if 0.75 <= w1_r / w0_r <= 1.45 and 0.75 <= w3_r / w0_r <= 1.45:
+                        d1_rows.append(center - 0.5 * float(x1[0] + x1[-1]))
+                        d3_rows.append(center - 0.5 * float(x3[0] + x3[-1]))
+                if len(d1_rows) >= 10:
+                    d1 = float(np.median(d1_rows))
+                    d3 = float(np.median(d3_rows))
                     anti = 0.5 * (d1 - d3)
-                    ratio_top = w1_top / max(1.0, float(w0_top))
-                    if (
-                        d1 * d3 < 0
-                        and 0.65 <= ratio_top <= 1.45
-                        and w1_top >= 0.45 * max(1, w1_full)
-                        and w3_top >= 0.45 * max(1, w3_full)
-                        and abs(anti) >= 12.0
-                    ):
-                        MARGIN = 84
-                        s1 = max(MARGIN - int(xs1_full.min()), min(W_C - 1 - MARGIN - int(xs1_full.max()), anti))
-                        s3 = max(MARGIN - int(xs3_full.min()), min(W_C - 1 - MARGIN - int(xs3_full.max()), -anti))
-                        if s1 * anti > 0 and s3 * -anti > 0:
-                            mag = int(round(min(abs(s1), abs(s3)) * (1.0 if anti > 0 else -1.0)))
-                            if abs(mag) >= 6:
-                                def _shift_x(pil_im: Image.Image, dx: int) -> Image.Image:
-                                    arr_s = np.array(pil_im, dtype=np.uint8)
-                                    dst_s = np.zeros_like(arr_s)
-                                    src0 = max(0, -dx)
-                                    src1 = min(W_C, W_C - dx)
-                                    if src1 > src0:
-                                        dst_s[:, src0 + dx : src1 + dx] = arr_s[:, src0:src1]
-                                    return Image.fromarray(dst_s)
+                    if d1 * d3 < 0 and abs(anti) >= 12.0:
+                        MARGIN = 24
+                        t1 = max(anti - 8.0, min(anti + 8.0, d1))
+                        t3 = max(-anti - 8.0, min(-anti + 8.0, d3))
+                        s1 = int(round(max(MARGIN - int(xs1_full.min()), min(W_C - 1 - MARGIN - int(xs1_full.max()), t1))))
+                        s3 = int(round(max(MARGIN - int(xs3_full.min()), min(W_C - 1 - MARGIN - int(xs3_full.max()), t3))))
+                        if s1 * anti > 0 and s3 * -anti > 0 and min(abs(s1), abs(s3)) >= 6:
+                            def _shift_x(pil_im: Image.Image, dx: int) -> Image.Image:
+                                arr_s = np.array(pil_im, dtype=np.uint8)
+                                dst_s = np.zeros_like(arr_s)
+                                src0 = max(0, -dx)
+                                src1 = min(W_C, W_C - dx)
+                                if src1 > src0:
+                                    dst_s[:, src0 + dx : src1 + dx] = arr_s[:, src0:src1]
+                                return Image.fromarray(dst_s)
 
-                                imgs_1k[1] = _shift_x(imgs_1k[1], mag)
-                                imgs_1k[3] = _shift_x(imgs_1k[3], -mag)
-                                views = imgs_1k
-                                print(
-                                    f"[pixal3d] MV turntable core-axis shift: v1 {mag:+d}px, v3 {-mag:+d}px",
-                                    flush=True,
-                                )
+                            imgs_1k[1] = _shift_x(imgs_1k[1], s1)
+                            imgs_1k[3] = _shift_x(imgs_1k[3], s3)
+                            views = imgs_1k
+                            print(
+                                f"[pixal3d] MV turntable cranium-axis shift: v1 {s1:+d}px, v3 {s3:+d}px",
+                                flush=True,
+                            )
     except Exception as exc:
         print(f"[pixal3d] Warning: MV turntable core-axis shift skipped: {exc}", flush=True)
 
@@ -1338,7 +1340,7 @@ def _solid_to_glb(
 
     cm = cumesh.CuMesh()
     cm.init(vertices, faces)
-    cm.remove_small_connected_components(1e-4)
+    cm.remove_small_connected_components(2e-3)
     cm.fill_holes(max_hole_perimeter=3e-2)
     vertices, faces = cm.read()
 
@@ -1406,6 +1408,7 @@ def _solid_to_glb(
         cm.repair_non_manifold_edges()
         cm.remove_small_connected_components(1e-3)
         cm.fill_holes(max_hole_perimeter=3e-2)
+        cm.remove_small_connected_components(1e-3)
         cm.unify_face_orientations()
     else:
         cm.simplify(decimation_target * 3, verbose=False)
