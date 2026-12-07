@@ -421,6 +421,187 @@ def _install_sparse_proj_patch() -> None:
 
 
 _SAFE_DECODE_PATCHED = False
+_SPARSE_CLEANUP_PATCHED = False
+
+
+def _fill_2d_small_enclosed_holes(slc: np.ndarray, max_area: int) -> np.ndarray:
+    from scipy import ndimage
+
+    inv = ~slc
+    lbl, num = ndimage.label(inv)
+    if num <= 1:
+        return slc
+    border = np.unique(np.concatenate([lbl[0, :], lbl[-1, :], lbl[:, 0], lbl[:, -1]]))
+    counts = np.bincount(lbl.ravel())
+    counts[0] = max_area + 1
+    counts[border] = max_area + 1
+    fill_lbls = np.flatnonzero(counts <= max_area)
+    if fill_lbls.size == 0:
+        return slc
+    return slc | np.isin(lbl, fill_lbls)
+
+
+def _clean_occupancy_grid_3d(
+    grid: np.ndarray,
+    max_hole_area: int = 9,
+    min_component_voxels: int = 8,
+) -> Tuple[np.ndarray, int]:
+    """
+    Non-destructive 3-axis sparse occupancy cleanup (based on TRELLIS.2 sidecar
+    Sparse Structure Cleanup `remove_small_holes`, extended across XY/XZ/YZ slices):
+    - Prunes tiny disconnected 3D floating dust specks (< min_component_voxels)
+    - Seals small enclosed 2D pinholes (<= max_hole_area) in surface caps/walls
+      WITHOUT filling the hollow interior or bridging open gaps (eyelids/dreadlocks).
+    """
+    from scipy import ndimage
+
+    out = grid.astype(bool, copy=True)
+    if min_component_voxels > 1:
+        lbl3, n3 = ndimage.label(out, structure=np.ones((3, 3, 3), dtype=bool))
+        if n3 > 1:
+            cnt = np.bincount(lbl3.ravel())
+            cnt[0] = 0
+            keep = np.flatnonzero(cnt >= min_component_voxels)
+            if keep.size == 0:
+                keep = np.array([int(cnt.argmax())])
+            out = np.isin(lbl3, keep)
+
+    before = int(out.sum())
+    if max_hole_area > 0 and before > 0:
+        acc = out.copy()
+        for i in range(out.shape[0]):
+            acc[i, :, :] |= _fill_2d_small_enclosed_holes(out[i, :, :], max_hole_area)
+        for j in range(out.shape[1]):
+            acc[:, j, :] |= _fill_2d_small_enclosed_holes(acc[:, j, :], max_hole_area)
+        for k in range(out.shape[2]):
+            acc[:, :, k] |= _fill_2d_small_enclosed_holes(acc[:, :, k], max_hole_area)
+        out = acc
+
+    if not out.any():
+        return grid.astype(bool, copy=True), 0
+    return out, int(out.sum()) - before
+
+
+def _install_sparse_structure_cleanup_patch() -> None:
+    """
+    Patches Stage 1 (`sample_sparse_structure`, 64^3 -> 32^3) so enclosed pinholes in unseen
+    areas (e.g. crown/back of hair) are closed BEFORE shape & texture diffusion, letting the
+    flow models natively generate sharp 1536^3 geometry and genuine PBR texture without white patches.
+    """
+    global _SPARSE_CLEANUP_PATCHED
+    if _SPARSE_CLEANUP_PATCHED:
+        return
+
+    def _patched_sample_sparse_structure(
+        self: Any,
+        cond: dict,
+        resolution: int,
+        num_samples: int = 1,
+        sampler_params: dict = {},
+    ) -> torch.Tensor:
+        flow_model = self.models["sparse_structure_flow_model"]
+        reso = flow_model.resolution
+        in_channels = flow_model.in_channels
+        noise = torch.randn(num_samples, in_channels, reso, reso, reso).to(self.device)
+        merged_params = {**self.sparse_structure_sampler_params, **(sampler_params or {})}
+        if self.low_vram:
+            flow_model.to(self.device)
+        z_s = self.sparse_structure_sampler.sample(
+            flow_model,
+            noise,
+            **cond,
+            **merged_params,
+            verbose=True,
+            tqdm_desc="Sampling sparse structure (proj)",
+        ).samples
+        if self.low_vram:
+            flow_model.cpu()
+
+        decoder = self.models["sparse_structure_decoder"]
+        if self.low_vram:
+            decoder.to(self.device)
+        decoded = decoder(z_s) > 0
+        if self.low_vram:
+            decoder.cpu()
+
+        try:
+            t0 = time.time()
+            arr = decoded[:, 0].detach().cpu().numpy().astype(bool)
+            total_added = 0
+            for b in range(arr.shape[0]):
+                cleaned_b, added_b = _clean_occupancy_grid_3d(
+                    arr[b], max_hole_area=9, min_component_voxels=8
+                )
+                arr[b] = cleaned_b
+                total_added += added_b
+            decoded = torch.from_numpy(arr[:, None]).to(device=decoded.device, dtype=torch.bool)
+            print(
+                f"[pixal3d] Stage-1 sparse structure cleanup (64^3): +{total_added} pinhole voxels in {(time.time() - t0) * 1000:.1f}ms",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[pixal3d] Stage-1 sparse cleanup notice: {exc}", flush=True)
+
+        if resolution != decoded.shape[2]:
+            ratio = decoded.shape[2] // resolution
+            decoded = torch.nn.functional.max_pool3d(decoded.float(), ratio, ratio, 0) > 0.5
+        coords = torch.argwhere(decoded)[:, [0, 2, 3, 4]].int()
+        return coords
+
+    Pixal3DImageTo3DPipeline.sample_sparse_structure = _patched_sample_sparse_structure
+    _SPARSE_CLEANUP_PATCHED = True
+    print("[pixal3d] Installed Stage-1 3-axis sparse structure pinhole cleanup patch", flush=True)
+
+
+def _wrap_decoder_upsample_cleanup(pipe: Any) -> None:
+    """
+    Wraps `shape_slat_decoder.upsample` (Stage 3a, LR 512 -> HR 96^3 token grid) to seal
+    1..4-token enclosed pinholes before HR shape & HR texture flow sampling, so both
+    `shape_slat_flow_model_1024` and `tex_slat_flow_model_1024` populate real detail & color there.
+    """
+    decoder = getattr(pipe, "models", {}).get("shape_slat_decoder")
+    if decoder is None or getattr(decoder, "_stlonline_upsample_wrapped", False):
+        return
+
+    orig_upsample = decoder.upsample
+
+    def _cleaned_upsample(slat: Any, upsample_times: int = 4) -> torch.Tensor:
+        hr_coords = orig_upsample(slat, upsample_times=upsample_times)
+        try:
+            if hr_coords.ndim == 2 and hr_coords.shape[1] == 4 and hr_coords.shape[0] > 64:
+                t0 = time.time()
+                grid_res = 96
+                q96 = ((hr_coords[:, 1:].float() + 0.5) / 512.0 * (grid_res - 1)).round().clamp(0, grid_res - 1).int()
+                b_vals = hr_coords[:, 0].unique()
+                extra_batches = []
+                added_tokens = 0
+                for b_val in b_vals:
+                    b_mask = hr_coords[:, 0] == b_val
+                    pts = q96[b_mask].detach().cpu().numpy()
+                    occ = np.zeros((grid_res, grid_res, grid_res), dtype=bool)
+                    occ[pts[:, 0], pts[:, 1], pts[:, 2]] = True
+                    cleaned, _ = _clean_occupancy_grid_3d(occ, max_hole_area=4, min_component_voxels=0)
+                    added_mask = cleaned & (~occ)
+                    n_add = int(added_mask.sum())
+                    if 0 < n_add <= 2500:
+                        add_zyx = np.argwhere(added_mask)
+                        add_t = torch.from_numpy(add_zyx).to(device=hr_coords.device, dtype=torch.float32)
+                        add_512 = torch.round(add_t / float(grid_res - 1) * 512.0 - 0.5).clamp(0, 511).to(dtype=hr_coords.dtype)
+                        b_col = torch.full((n_add, 1), int(b_val.item()), device=hr_coords.device, dtype=hr_coords.dtype)
+                        extra_batches.append(torch.cat([b_col, add_512], dim=1))
+                        added_tokens += n_add
+                if extra_batches:
+                    hr_coords = torch.cat([hr_coords, *extra_batches], dim=0)
+                print(
+                    f"[pixal3d] Stage-3a HR token pinhole cleanup (96^3): +{added_tokens} tokens in {(time.time() - t0) * 1000:.1f}ms",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[pixal3d] Stage-3a HR cleanup notice: {exc}", flush=True)
+        return hr_coords
+
+    decoder.upsample = _cleaned_upsample
+    decoder._stlonline_upsample_wrapped = True
 
 
 def _install_safe_decode_patch() -> None:
@@ -462,11 +643,25 @@ def _install_safe_decode_patch() -> None:
                 torch.cuda.empty_cache()
             except Exception:
                 pass
+        # Seal residual micro-pinholes (up to ~1.6mm diameter, perimeter <= 5e-2) while VRAM is free
+        try:
+            import cumesh as _cm
+
+            for m_obj in res:
+                cm = _cm.CuMesh()
+                cm.init(m_obj.vertices.cuda(), m_obj.faces.int().cuda())
+                cm.fill_holes(max_hole_perimeter=5e-2)
+                nv, nf = cm.read()
+                m_obj.vertices = nv.to(m_obj.vertices.device)
+                m_obj.faces = nf.to(m_obj.faces.device)
+                del cm
+        except Exception as exc:
+            print(f"[pixal3d] Micro-pinhole seal notice: {exc}", flush=True)
         return res
 
     Pixal3DImageTo3DPipeline.decode_latent = _safe_decode_latent
     _SAFE_DECODE_PATCHED = True
-    print("[pixal3d] Installed pre-decode VRAM offload patch (prevents 4-view CuMesh OOM)", flush=True)
+    print("[pixal3d] Installed pre-decode VRAM offload + micro-pinhole seal patch", flush=True)
 
 
 def _restore_pipeline_to_gpu(pipe: Any) -> None:
@@ -492,6 +687,7 @@ def get_single_pipeline() -> Pixal3DImageTo3DPipeline:
     global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE, _BOOT_METRICS
     low_vram = _use_low_vram()
     _install_sparse_proj_patch()
+    _install_sparse_structure_cleanup_patch()
     _install_safe_decode_patch()
 
     # Offload MV pipeline from GPU if active so both never collide in 32 GB VRAM
@@ -515,6 +711,7 @@ def get_single_pipeline() -> Pixal3DImageTo3DPipeline:
 
         t_load = time.time()
         pipe = Pixal3DImageTo3DPipeline.from_pretrained(model_dir)
+        _wrap_decoder_upsample_cleanup(pipe)
         _attach_cond_extractors(pipe, is_mv=False, use_low_vram=low_vram)
         pipe.low_vram = low_vram
         if low_vram:
@@ -544,6 +741,7 @@ def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
     global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE
     low_vram = _use_low_vram()
     _install_sparse_proj_patch()
+    _install_sparse_structure_cleanup_patch()
     _install_safe_decode_patch()
 
     if _SINGLE_PIPE is not None and _ACTIVE_GPU_MODE == "single":
@@ -558,6 +756,7 @@ def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
         model_dir = _resolve_model_dir()
         t0 = time.time()
         pipe = Pixal3DMVImageTo3DPipeline.from_pretrained(model_dir, "pipeline_mv.json")
+        _wrap_decoder_upsample_cleanup(pipe)
         _attach_cond_extractors(pipe, is_mv=True, use_low_vram=low_vram)
         pipe.low_vram = low_vram
         if low_vram:
@@ -886,348 +1085,41 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     )
 
 
-def _preclean_and_seal_raw_mesh(vertices: torch.Tensor, faces: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Clean duplicate/non-manifold faces and seal open boundary holes before solid remeshing."""
+def _heal_pbr_empty_voxel_texels(glb: Any) -> None:
+    """
+    Fixes upstream o_voxel + libwebp bug: when `grid_sample_3d` samples an empty voxel inside
+    a hole-filled triangle, `o_voxel` leaves `alpha=0, roughness=0` un-inpainted inside UV
+    islands, causing mirror-white glare and lossy WebP RGB macroblock corruption on OPAQUE meshes.
+    """
     try:
-        import cumesh
+        import cv2
 
-        v_in = vertices.cuda().float().contiguous()
-        f_in = faces.cuda().int().contiguous()
-        cm = cumesh.CuMesh()
-        cm.init(v_in, f_in)
-        orig_f = int(cm.num_faces)
-        for max_perim in (0.06, 0.25):
-            cm.remove_duplicate_faces()
-            cm.repair_non_manifold_edges()
-            cm.remove_small_connected_components(1e-4)
-            cm.fill_holes(max_hole_perimeter=max_perim)
-        cm.unify_face_orientations()
-        v_out, f_out = cm.read()
-        if v_out.shape[0] > 0 and f_out.shape[0] > 0:
-            print(f"[pixal3d] Pre-cleaned raw mesh: {orig_f} -> {int(f_out.shape[0])} faces", flush=True)
-            return v_out, f_out
+        vis = getattr(glb, "visual", None)
+        mat = getattr(vis, "material", None)
+        base_pil = getattr(mat, "baseColorTexture", None)
+        if base_pil is None:
+            return
+        base_np = np.array(base_pil.convert("RGBA"), dtype=np.uint8)
+        low_alpha = (base_np[..., 3] < 180).astype(np.uint8)
+        n_void = int(low_alpha.sum())
+        if n_void > 0:
+            kernel = np.ones((3, 3), np.uint8)
+            void_mask = cv2.dilate(low_alpha, kernel, iterations=1)
+            rgb_healed = cv2.inpaint(base_np[..., :3], void_mask, 5, cv2.INPAINT_TELEA)
+            base_np[..., :3] = rgb_healed
+            mr_pil = getattr(mat, "metallicRoughnessTexture", None)
+            if mr_pil is not None:
+                mr_np = np.array(mr_pil.convert("RGB"), dtype=np.uint8)
+                mr_healed = cv2.inpaint(mr_np, void_mask, 5, cv2.INPAINT_TELEA)
+                healed_bool = void_mask > 0
+                mr_healed[healed_bool, 1] = np.maximum(mr_healed[healed_bool, 1], 128)
+                mat.metallicRoughnessTexture = Image.fromarray(mr_healed)
+            print(f"[pixal3d] Healed {n_void} empty-voxel PBR texels (prevented WebP/mirror white patches)", flush=True)
+        # Guarantee alpha=255 everywhere on OPAQUE PBR texture so libwebp never discards RGB under A=0
+        base_np[..., 3] = 255
+        mat.baseColorTexture = Image.fromarray(base_np)
     except Exception as exc:
-        print(f"[pixal3d] Pre-clean skipped ({exc}); using raw mesh", flush=True)
-    return vertices, faces
-
-
-_SOLID_REMESH_PATCHED = False
-
-
-def _install_solid_remesh_patch() -> None:
-    """Replace narrow-band UDF remeshing with solid flood-filled SDF Dual Contouring to eliminate micro-tunnels and hollow double walls."""
-    global _SOLID_REMESH_PATCHED
-    if _SOLID_REMESH_PATCHED or os.environ.get("DISABLE_SOLID_REMESH", "0") == "1":
-        return
-
-    import cumesh
-    import cumesh.remeshing as remesh_mod
-    import torch.nn.functional as F
-    from scipy import ndimage
-
-    orig_remesh_dc = remesh_mod.remesh_narrow_band_dc
-
-    def _solid_watertight_remesh_dc(
-        vertices: torch.Tensor,
-        faces: torch.Tensor,
-        center: torch.Tensor,
-        scale: float,
-        resolution: int,
-        band: float = 2.8,
-        project_back: float = 0.9,
-        verbose: bool = False,
-        bvh=None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        t0 = time.time()
-        try:
-            device = vertices.device
-            if bvh is None:
-                bvh = cumesh.cuBVH(vertices, faces)
-
-            R = 256
-            pad_vox = 8
-            grid_extent = float(scale) * (R - 1) / float(R - 2 * pad_vox)
-            step = grid_extent / float(R - 1)
-            grid_origin = center.to(device=device, dtype=torch.float32) - 0.5 * grid_extent
-
-            r_close_vox = max(1.8, min(3.5, float(band)))
-            r_close = r_close_vox * step
-
-            lin = torch.linspace(0.0, grid_extent, R, device=device, dtype=torch.float32)
-            yy, zz = torch.meshgrid(lin, lin, indexing="ij")
-            yy_flat = yy.reshape(-1)
-            zz_flat = zz.reshape(-1)
-            slice_pts = R * R
-
-            shell_u8 = torch.zeros((R, R, R), dtype=torch.uint8, device=device)
-            x_chunk = 16
-            for x0 in range(0, R, x_chunk):
-                x1 = min(R, x0 + x_chunk)
-                nx = x1 - x0
-                xs = lin[x0:x1].repeat_interleave(slice_pts)
-                ys = yy_flat.repeat(nx)
-                zs = zz_flat.repeat(nx)
-                pts = torch.stack([xs, ys, zs], dim=-1) + grid_origin
-                d = bvh.unsigned_distance(pts)[0]
-                shell_u8[x0:x1] = (d <= r_close).reshape(nx, R, R).to(torch.uint8)
-
-            def _enclose6_gpu(m: torch.Tensor) -> torch.Tensor:
-                h = torch.cummax(m, dim=0).values
-                h = h + torch.cummax(m.flip(0), dim=0).values.flip(0)
-                h = h + torch.cummax(m, dim=1).values
-                h = h + torch.cummax(m.flip(1), dim=1).values.flip(1)
-                h = h + torch.cummax(m, dim=2).values
-                h = h + torch.cummax(m.flip(2), dim=2).values.flip(2)
-                return (h == 6).to(torch.uint8)
-
-            def _morph_close_gpu(m: torch.Tensor, radius: int = 5) -> torch.Tensor:
-                x = m.float().unsqueeze(0).unsqueeze(0)
-                for _ in range(radius):
-                    x = F.max_pool3d(x, kernel_size=3, stride=1, padding=1)
-                for _ in range(radius):
-                    x = -F.max_pool3d(-x, kernel_size=3, stride=1, padding=1)
-                return (x[0, 0] > 0.5).to(torch.uint8)
-
-            # 1. 6-ray enclosure fills the core interior even if the raw shell has wide gaps/open base
-            solid_u8 = torch.maximum(shell_u8, _enclose6_gpu(shell_u8))
-            del shell_u8
-            # 2. Gentle GPU 3D morphological closing (r=2 vox) seals micro-pinholes without bridging facial features (eyes/nose)
-            solid_u8 = _morph_close_gpu(solid_u8, radius=2)
-            # 3. Second 6-ray pass closes any remaining pockets behind sealed slits
-            solid_u8 = torch.maximum(solid_u8, _enclose6_gpu(solid_u8))
-
-            # Guarantee exterior air connects cleanly around all 6 boundary faces
-            solid_u8[:2, :, :] = 0
-            solid_u8[-2:, :, :] = 0
-            solid_u8[:, :2, :] = 0
-            solid_u8[:, -2:, :] = 0
-            solid_u8[:, :, :2] = 0
-            solid_u8[:, :, -2:] = 0
-
-            solid_np = solid_u8.cpu().numpy().astype(bool)
-            del solid_u8
-
-            # 4. 6-connected exterior flood-fill: everything unreachable from outside becomes 100% solid interior
-            air_labels, _ = ndimage.label(~solid_np)
-            ext_label = int(air_labels[0, 0, 0])
-            filled_np = air_labels != ext_label
-            del air_labels, solid_np
-
-            total_solid = int(filled_np.sum())
-            if total_solid < 100:
-                print("[pixal3d] Solid remesh: empty voxel fill, falling back to original DC", flush=True)
-                return orig_remesh_dc(
-                    vertices, faces, center, scale, resolution,
-                    band=band, project_back=project_back, verbose=verbose, bvh=bvh,
-                )
-
-            # Drop tiny floating debris islands (< 0.5% of main solid volume)
-            solid_labels, n_solid = ndimage.label(filled_np)
-            if n_solid > 1:
-                counts = np.bincount(solid_labels.ravel())
-                counts[0] = 0
-                max_cnt = int(counts.max())
-                keep_mask = counts >= max(32, int(max_cnt * 0.005))
-                keep_mask[0] = False
-                filled_np = keep_mask[solid_labels]
-            del solid_labels
-
-            # Smooth Euclidean Signed Distance Field (<0 inside solid, >0 outside air)
-            edt_out = ndimage.distance_transform_edt(~filled_np).astype(np.float32)
-            edt_in = ndimage.distance_transform_edt(filled_np).astype(np.float32)
-            undo_vox = r_close_vox * 0.85
-            sdf_vox = np.where(filled_np, -edt_in + 0.5, edt_out - 0.5) + undo_vox
-            del edt_out, edt_in, filled_np
-            sdf_vox = ndimage.gaussian_filter(sdf_vox, sigma=0.5)
-            sdf_world = (sdf_vox * step).astype(np.float32)
-            del sdf_vox
-
-            # grid_sample expects (1, 1, D=Z, H=Y, W=X) with grid coords in (x, y, z)
-            sdf_tex = (
-                torch.from_numpy(sdf_world)
-                .permute(2, 1, 0)
-                .contiguous()
-                .unsqueeze(0)
-                .unsqueeze(0)
-                .to(device=device)
-            )
-            del sdf_world
-
-            def _sample_sdf(pts_xyz: torch.Tensor) -> torch.Tensor:
-                norm = ((pts_xyz - grid_origin) / grid_extent) * 2.0 - 1.0
-                n = pts_xyz.shape[0]
-                out = torch.empty((n,), dtype=torch.float32, device=device)
-                chunk = 2_000_000
-                for s in range(0, n, chunk):
-                    e = min(n, s + chunk)
-                    g = norm[s:e].view(1, 1, 1, e - s, 3)
-                    out[s:e] = F.grid_sample(
-                        sdf_tex, g, mode="bilinear", padding_mode="border", align_corners=True
-                    ).view(-1)
-                return out
-
-            # Cap DC grid at 512^3 (0.2% resolution, 4x faster, then distance-gated project_back restores 1024^3 crispness)
-            dc_res = 512 if int(resolution) >= 512 else int(resolution)
-            base_res = dc_res
-            while base_res > 32 and base_res % 2 == 0:
-                base_res //= 2
-
-            OFFSETS = torch.tensor(
-                [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]],
-                dtype=torch.int32,
-                device=device,
-            )
-            edge_neighbor_voxel_offset = torch.tensor(
-                [
-                    [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
-                    [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
-                    [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
-                ],
-                dtype=torch.int32,
-                device=device,
-            ).unsqueeze(0)
-            quad_split_1_n = torch.tensor([0, 1, 2, 0, 2, 3], dtype=torch.long, device=device)
-            quad_split_1_p = torch.tensor([0, 2, 1, 0, 3, 2], dtype=torch.long, device=device)
-            quad_split_2_n = torch.tensor([0, 1, 3, 3, 1, 2], dtype=torch.long, device=device)
-            quad_split_2_p = torch.tensor([0, 3, 1, 3, 2, 1], dtype=torch.long, device=device)
-
-            coords = torch.stack(
-                torch.meshgrid(
-                    torch.arange(base_res, device=device),
-                    torch.arange(base_res, device=device),
-                    torch.arange(base_res, device=device),
-                    indexing="ij",
-                ),
-                dim=-1,
-            ).int().reshape(-1, 3)
-
-            while True:
-                cell_size = float(scale) / float(base_res)
-                pts = ((coords.float() + 0.5) / float(base_res) - 0.5) * float(scale) + center.to(device)
-                dists = torch.abs(_sample_sdf(pts))
-                coords = coords[dists < 0.95 * cell_size]
-                if base_res >= dc_res:
-                    break
-                base_res *= 2
-                coords = (coords * 2).unsqueeze(1) + OFFSETS.unsqueeze(0)
-                coords = coords.reshape(-1, 3)
-
-            Nvox = int(coords.shape[0])
-            if Nvox == 0:
-                print("[pixal3d] Solid remesh: 0 active voxels, falling back to original DC", flush=True)
-                return orig_remesh_dc(
-                    vertices, faces, center, scale, resolution,
-                    band=band, project_back=project_back, verbose=verbose, bvh=bvh,
-                )
-
-            hashmap_vox = remesh_mod._init_hashmap(dc_res, 2 * Nvox, device)
-            cumesh._C.hashmap_insert_3d_idx_as_val_cuda(
-                *hashmap_vox,
-                torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=1),
-                dc_res, dc_res, dc_res,
-            )
-
-            coords = coords.contiguous()
-            grid_verts = cumesh._C.get_sparse_voxel_grid_active_vertices(
-                *hashmap_vox, coords, dc_res, dc_res, dc_res
-            )
-            Nvert = int(grid_verts.shape[0])
-            pts_vert = (grid_verts.float() / float(dc_res) - 0.5) * float(scale) + center.to(device)
-            distances_vert = _sample_sdf(pts_vert)
-            del sdf_tex
-
-            hashmap_vert = remesh_mod._init_hashmap(dc_res + 1, 2 * Nvert, device)
-            cumesh._C.hashmap_insert_3d_idx_as_val_cuda(
-                *hashmap_vert,
-                torch.cat([torch.zeros_like(grid_verts[:, :1]), grid_verts], dim=1),
-                dc_res + 1, dc_res + 1, dc_res + 1,
-            )
-
-            dual_verts, intersected = cumesh._C.simple_dual_contour(
-                *hashmap_vert, coords, distances_vert, dc_res + 1, dc_res + 1, dc_res + 1
-            )
-
-            edge_neighbor_voxel = coords.reshape(Nvox, 1, 1, 3) + edge_neighbor_voxel_offset
-            connected_voxel = edge_neighbor_voxel[intersected != 0]
-            intersected = intersected[intersected != 0]
-            M = int(connected_voxel.shape[0])
-            connected_voxel_hash_key = torch.cat(
-                [torch.zeros((M * 4, 1), dtype=torch.int, device=device), connected_voxel.reshape(-1, 3)],
-                dim=1,
-            )
-            connected_voxel_indices = cumesh._C.hashmap_lookup_3d_cuda(
-                *hashmap_vox, connected_voxel_hash_key, dc_res, dc_res, dc_res
-            ).reshape(M, 4).int()
-            connected_voxel_valid = (connected_voxel_indices != 0xFFFFFFFF).all(dim=1)
-            quad_indices = connected_voxel_indices[connected_voxel_valid].int()
-            intersected_dir = intersected[connected_voxel_valid].int()
-
-            unique_verts = torch.unique(quad_indices.reshape(-1))
-            dual_verts = dual_verts[unique_verts]
-            vert_map = torch.zeros((Nvox,), dtype=torch.int32, device=device)
-            vert_map[unique_verts] = torch.arange(unique_verts.shape[0], dtype=torch.int32, device=device)
-            quad_indices = vert_map[quad_indices]
-
-            mesh_vertices = (dual_verts / float(dc_res) - 0.5) * float(scale) + center.to(device)
-            attempt_0 = torch.where(
-                (intersected_dir == 1).unsqueeze(1),
-                quad_indices[:, quad_split_1_p],
-                quad_indices[:, quad_split_1_n],
-            )
-            n0 = torch.cross(
-                mesh_vertices[attempt_0[:, 1]] - mesh_vertices[attempt_0[:, 0]],
-                mesh_vertices[attempt_0[:, 2]] - mesh_vertices[attempt_0[:, 0]],
-                dim=1,
-            )
-            n1 = torch.cross(
-                mesh_vertices[attempt_0[:, 2]] - mesh_vertices[attempt_0[:, 1]],
-                mesh_vertices[attempt_0[:, 3]] - mesh_vertices[attempt_0[:, 1]],
-                dim=1,
-            )
-            align0 = (n0 * n1).sum(dim=1).abs()
-
-            attempt_1 = torch.where(
-                (intersected_dir == 1).unsqueeze(1),
-                quad_indices[:, quad_split_2_p],
-                quad_indices[:, quad_split_2_n],
-            )
-            n0 = torch.cross(
-                mesh_vertices[attempt_1[:, 1]] - mesh_vertices[attempt_1[:, 0]],
-                mesh_vertices[attempt_1[:, 2]] - mesh_vertices[attempt_1[:, 0]],
-                dim=1,
-            )
-            n1 = torch.cross(
-                mesh_vertices[attempt_1[:, 2]] - mesh_vertices[attempt_1[:, 1]],
-                mesh_vertices[attempt_1[:, 3]] - mesh_vertices[attempt_1[:, 1]],
-                dim=1,
-            )
-            align1 = (n0 * n1).sum(dim=1).abs()
-            mesh_triangles = torch.where((align0 > align1).unsqueeze(1), attempt_0, attempt_1).reshape(-1, 3)
-
-            # Distance-gated projection: snap real geometry back to crisp 1024^3 surface, keep sealed pinhole caps smooth
-            if project_back > 0:
-                dist_orig, face_id, uvw = bvh.unsigned_distance(mesh_vertices, return_uvw=True)
-                orig_tri_verts = vertices[faces[face_id.long()]]
-                projected_verts = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
-                blend = (1.0 - (dist_orig / (3.0 * step)).clamp(0.0, 1.0)).unsqueeze(-1)
-                mesh_vertices = mesh_vertices - (float(project_back) * blend) * (mesh_vertices - projected_verts)
-
-            print(
-                f"[pixal3d] Solid watertight remesh ({R}^3 closing r={r_close_vox:.1f} -> {dc_res}^3 DC): "
-                f"{int(mesh_vertices.shape[0])} verts, {int(mesh_triangles.shape[0])} faces in {time.time() - t0:.2f}s",
-                flush=True,
-            )
-            return mesh_vertices.float().contiguous(), mesh_triangles.int().contiguous()
-        except Exception as exc:
-            print(f"[pixal3d] Solid remesh failed ({type(exc).__name__}: {exc}); falling back to original DC", flush=True)
-            return orig_remesh_dc(
-                vertices, faces, center, scale, resolution,
-                band=band, project_back=project_back, verbose=verbose, bvh=bvh,
-            )
-
-    remesh_mod.remesh_narrow_band_dc = _solid_watertight_remesh_dc
-    _SOLID_REMESH_PATCHED = True
-    print("[pixal3d] Installed solid watertight flood-fill SDF remesher (eliminates pinholes & inner cavity)", flush=True)
+        print(f"[pixal3d] Warning: _heal_pbr_empty_voxel_texels skipped: {exc}", flush=True)
 
 
 def export_glb_file(
@@ -1248,10 +1140,7 @@ def export_glb_file(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    _install_solid_remesh_patch()
-
     def _run_to_glb(dec: int, tex: int) -> Any:
-        # Pass ORIGINAL raw mesh.vertices/faces so BVH only contains occupied attr_volume triangles (no white/grey empty-voxel fill_holes patches!)
         return o_voxel.postprocess.to_glb(
             vertices=mesh.vertices,
             faces=mesh.faces,
@@ -1311,8 +1200,10 @@ def export_glb_file(
                         ext.cuda()
 
     glb.apply_transform(PIXAL3D_GLB_ROT)
+    _heal_pbr_empty_voxel_texels(glb)
     if front_hi_rgba is not None and front_camera_params is not None:
         _enhance_front_texture_gpu(glb, front_hi_rgba, front_camera_params)
+        _heal_pbr_empty_voxel_texels(glb)
     glb.export(out_path, extension_webp=True)
     return os.path.getsize(out_path)
 
@@ -1436,8 +1327,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 2.0))
-    remesh_project = float(inp.get("remesh_project", 0.95))
+    remesh_band = float(inp.get("remesh_band", 1.0))
+    remesh_project = float(inp.get("remesh_project", 0.9))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
