@@ -1085,41 +1085,264 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     )
 
 
-def _heal_pbr_empty_voxel_texels(glb: Any) -> None:
-    """
-    Fixes upstream o_voxel + libwebp bug: when `grid_sample_3d` samples an empty voxel inside
-    a hole-filled triangle, `o_voxel` leaves `alpha=0, roughness=0` un-inpainted inside UV
-    islands, causing mirror-white glare and lossy WebP RGB macroblock corruption on OPAQUE meshes.
-    """
+def _ensure_opaque_pbr_alpha(glb: Any) -> None:
+    """Guarantee alpha=255 everywhere and doubleSided=True on OPAQUE PBR texture so libwebp never discards RGB."""
     try:
-        import cv2
-
         vis = getattr(glb, "visual", None)
         mat = getattr(vis, "material", None)
+        if mat is None:
+            return
+        mat.doubleSided = True
         base_pil = getattr(mat, "baseColorTexture", None)
         if base_pil is None:
             return
         base_np = np.array(base_pil.convert("RGBA"), dtype=np.uint8)
-        low_alpha = (base_np[..., 3] < 180).astype(np.uint8)
-        n_void = int(low_alpha.sum())
-        if n_void > 0:
-            kernel = np.ones((3, 3), np.uint8)
-            void_mask = cv2.dilate(low_alpha, kernel, iterations=1)
-            rgb_healed = cv2.inpaint(base_np[..., :3], void_mask, 5, cv2.INPAINT_TELEA)
-            base_np[..., :3] = rgb_healed
-            mr_pil = getattr(mat, "metallicRoughnessTexture", None)
-            if mr_pil is not None:
-                mr_np = np.array(mr_pil.convert("RGB"), dtype=np.uint8)
-                mr_healed = cv2.inpaint(mr_np, void_mask, 5, cv2.INPAINT_TELEA)
-                healed_bool = void_mask > 0
-                mr_healed[healed_bool, 1] = np.maximum(mr_healed[healed_bool, 1], 128)
-                mat.metallicRoughnessTexture = Image.fromarray(mr_healed)
-            print(f"[pixal3d] Healed {n_void} empty-voxel PBR texels (prevented WebP/mirror white patches)", flush=True)
-        # Guarantee alpha=255 everywhere on OPAQUE PBR texture so libwebp never discards RGB under A=0
-        base_np[..., 3] = 255
-        mat.baseColorTexture = Image.fromarray(base_np)
+        if int((base_np[..., 3] < 255).sum()) > 0:
+            base_np[..., 3] = 255
+            mat.baseColorTexture = Image.fromarray(base_np)
     except Exception as exc:
-        print(f"[pixal3d] Warning: _heal_pbr_empty_voxel_texels skipped: {exc}", flush=True)
+        print(f"[pixal3d] Warning: _ensure_opaque_pbr_alpha skipped: {exc}", flush=True)
+
+
+def _solid_to_glb(
+    vertices: torch.Tensor,
+    faces: torch.Tensor,
+    attr_volume: torch.Tensor,
+    coords: torch.Tensor,
+    attr_layout: Dict[str, slice],
+    grid_size: Any,
+    aabb: Any,
+    decimation_target: int,
+    texture_size: int,
+    remesh: bool = True,
+    remesh_band: float = 1.2,
+    remesh_project: float = 0.8,
+) -> Any:
+    """
+    Watertight solid GLB extractor combining:
+    1. Official ComfyUI CelloCut (`sign_mode='solid'`, arXiv 2605.17853) narrow-band Dual Contouring
+       accelerated by CuMesh CUDA BVH — strips inner hollow double-shells, floating crumbs, and seals
+       all through-tunnel pinholes into a single watertight 2-manifold solid while snapping outer detail
+       (`project_back`) to the full 1536_cascade surface.
+    2. 3D cKDTree nearest-occupied-voxel fallback for unsampled/closed-pinhole texels (zero 2D UV
+       cross-chart color bleeding across face/hair UV islands).
+    """
+    import cv2
+    import cumesh
+    import nvdiffrast.torch as dr
+    import scipy.spatial
+    import trimesh
+    import trimesh.visual
+    from flex_gemm.ops.grid_sample import grid_sample_3d
+
+    aabb_t = torch.tensor(aabb, dtype=torch.float32, device=coords.device)
+    if isinstance(grid_size, int):
+        grid_t = torch.tensor([grid_size, grid_size, grid_size], dtype=torch.int32, device=coords.device)
+    elif isinstance(grid_size, (list, tuple, np.ndarray)):
+        grid_t = torch.tensor(grid_size, dtype=torch.int32, device=coords.device)
+    else:
+        grid_t = grid_size.to(device=coords.device, dtype=torch.int32)
+    voxel_size = (aabb_t[1] - aabb_t[0]) / grid_t
+
+    vertices = vertices.cuda().float().contiguous()
+    faces = faces.cuda().int().contiguous()
+
+    cm = cumesh.CuMesh()
+    cm.init(vertices, faces)
+    cm.fill_holes(max_hole_perimeter=3e-2)
+    vertices, faces = cm.read()
+
+    bvh = cumesh.cuBVH(vertices, faces)
+
+    if remesh:
+        center = aabb_t.mean(dim=0)
+        scale = float((aabb_t[1] - aabb_t[0]).max().item())
+        full_res = int(grid_t.max().item())
+        solid_ok = False
+        try:
+            import cellocut_remesh
+
+            t_rem = time.time()
+            dc_res = min(full_res, 512)
+            dc_band = max(float(remesh_band), 1.2)
+            rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
+            solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
+                vertices,
+                faces.long(),
+                resolution=dc_res,
+                band=dc_band,
+                project_back=float(remesh_project),
+                qef=False,
+                sign_mode="solid",
+                fill=20.0,
+                drop_small_components=0.01,
+                drop_inverted_components=True,
+                drop_enclosed_components=True,
+                center=center,
+                scale=rs_scale,
+            )
+            if solid_v.shape[0] > 100 and solid_f.shape[0] > 100:
+                cm.init(solid_v.cuda().float().contiguous(), solid_f.cuda().int().contiguous())
+                solid_ok = True
+                print(
+                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={remesh_project}): "
+                    f"{solid_v.shape[0]} verts, {solid_f.shape[0]} faces in {time.time() - t_rem:.2f}s",
+                    flush=True,
+                )
+        except Exception as rem_exc:
+            print(f"[pixal3d] Warning: CelloCut solid DC fallback to UDF DC: {rem_exc}", flush=True)
+
+        if not solid_ok:
+            cm.init(
+                *cumesh.remeshing.remesh_narrow_band_dc(
+                    vertices,
+                    faces,
+                    center=center,
+                    scale=(full_res + 3 * remesh_band) / full_res * scale,
+                    resolution=full_res,
+                    band=remesh_band,
+                    project_back=0.0,
+                    verbose=False,
+                    bvh=bvh,
+                )
+            )
+
+        cm.simplify(decimation_target, verbose=False)
+        cm.remove_duplicate_faces()
+        cm.repair_non_manifold_edges()
+        cm.remove_small_connected_components(1e-4)
+        cm.fill_holes(max_hole_perimeter=3e-2)
+        cm.unify_face_orientations()
+    else:
+        cm.simplify(decimation_target * 3, verbose=False)
+        cm.remove_duplicate_faces()
+        cm.repair_non_manifold_edges()
+        cm.remove_small_connected_components(1e-5)
+        cm.fill_holes(max_hole_perimeter=3e-2)
+        cm.simplify(decimation_target, verbose=False)
+        cm.remove_duplicate_faces()
+        cm.repair_non_manifold_edges()
+        cm.remove_small_connected_components(1e-5)
+        cm.fill_holes(max_hole_perimeter=3e-2)
+        cm.unify_face_orientations()
+
+    out_vertices, out_faces, out_uvs, out_vmaps = cm.uv_unwrap(
+        compute_charts_kwargs={
+            "threshold_cone_half_angle_rad": np.radians(90.0),
+            "refine_iterations": 0,
+            "global_iterations": 1,
+            "smooth_strength": 1,
+        },
+        return_vmaps=True,
+        verbose=False,
+    )
+    out_vertices = out_vertices.cuda()
+    out_faces = out_faces.cuda()
+    out_uvs = out_uvs.cuda()
+    out_vmaps = out_vmaps.cuda()
+    cm.compute_vertex_normals()
+    out_normals = cm.read_vertex_normals()[out_vmaps]
+
+    ctx = dr.RasterizeCudaContext()
+    uvs_rast = torch.cat(
+        [out_uvs * 2 - 1, torch.zeros_like(out_uvs[:, :1]), torch.ones_like(out_uvs[:, :1])],
+        dim=-1,
+    ).unsqueeze(0)
+    rast = torch.zeros((1, texture_size, texture_size, 4), device="cuda", dtype=torch.float32)
+    for i in range(0, out_faces.shape[0], 100000):
+        rast_chunk, _ = dr.rasterize(
+            ctx,
+            uvs_rast,
+            out_faces[i : i + 100000],
+            resolution=[texture_size, texture_size],
+        )
+        mask_chunk = rast_chunk[..., 3:4] > 0
+        rast_chunk[..., 3:4] += i
+        rast = torch.where(mask_chunk, rast_chunk, rast)
+
+    mask = rast[0, ..., 3] > 0
+    pos = dr.interpolate(out_vertices.unsqueeze(0), rast, out_faces)[0][0]
+    valid_pos = pos[mask]
+
+    _, face_id, uvw = bvh.unsigned_distance(valid_pos, return_uvw=True)
+    orig_tri_verts = vertices[faces[face_id.long()]]
+    valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+
+    sampled = grid_sample_3d(
+        attr_volume,
+        torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
+        shape=torch.Size([1, attr_volume.shape[1], *grid_t.tolist()]),
+        grid=((valid_pos - aabb_t[0]) / voxel_size).reshape(1, -1, 3),
+        mode="trilinear",
+    ).reshape(-1, attr_volume.shape[1])
+
+    # 3D nearest-occupied-voxel fallback for any texel whose trilinear alpha < 0.75 (zero 2D UV cross-chart bleed)
+    try:
+        alpha_vals = sampled[:, attr_layout["alpha"]].reshape(-1)
+        miss = alpha_vals < 0.75
+        n_miss = int(miss.sum().item())
+        if n_miss > 0 and coords.shape[0] > 0:
+            vox_world = ((coords.float() + 0.5) * voxel_size + aabb_t[0]).detach().cpu().numpy()
+            miss_pts = valid_pos[miss].detach().cpu().numpy()
+            tree3d = scipy.spatial.cKDTree(vox_world)
+            k_nn = min(4, vox_world.shape[0])
+            d_nn, idx_nn = tree3d.query(miss_pts, k=k_nn, workers=-1)
+            if k_nn == 1:
+                fill_attrs = attr_volume[torch.from_numpy(idx_nn).to(attr_volume.device, dtype=torch.long)]
+            else:
+                w = 1.0 / np.maximum(d_nn.astype(np.float32), 1e-5)
+                w /= w.sum(axis=-1, keepdims=True)
+                w_t = torch.from_numpy(w).to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
+                nb_attrs = attr_volume[torch.from_numpy(idx_nn).to(attr_volume.device, dtype=torch.long)].to(sampled.dtype)
+                fill_attrs = (nb_attrs * w_t).sum(dim=1)
+            sampled[miss] = fill_attrs.to(sampled.dtype)
+            print(f"[pixal3d] 3D-nearest voxel filled {n_miss} sparse/lid texels (zero UV bleed)", flush=True)
+    except Exception as nn_exc:
+        print(f"[pixal3d] Notice: 3D-nearest texel fallback skipped: {nn_exc}", flush=True)
+
+    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device="cuda", dtype=sampled.dtype)
+    attrs[mask] = sampled
+
+    mask_np = mask.cpu().numpy()
+    base_color = np.clip(attrs[..., attr_layout["base_color"]].cpu().numpy() * 255, 0, 255).astype(np.uint8)
+    metallic = np.clip(attrs[..., attr_layout["metallic"]].cpu().numpy() * 255, 0, 255).astype(np.uint8)
+    roughness = np.clip(attrs[..., attr_layout["roughness"]].cpu().numpy() * 255, 0, 255).astype(np.uint8)
+
+    # Seam padding ONLY outside UV islands (never modifies interior texels)
+    mask_inv = (~mask_np).astype(np.uint8)
+    base_color = cv2.inpaint(base_color, mask_inv, 3, cv2.INPAINT_TELEA)
+    metallic = cv2.inpaint(metallic, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+    roughness = cv2.inpaint(roughness, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+    opaque_alpha = np.full((*base_color.shape[:2], 1), 255, dtype=np.uint8)
+
+    material = trimesh.visual.material.PBRMaterial(
+        baseColorTexture=Image.fromarray(np.concatenate([base_color, opaque_alpha], axis=-1)),
+        baseColorFactor=np.array([255, 255, 255, 255], dtype=np.uint8),
+        metallicRoughnessTexture=Image.fromarray(
+            np.concatenate([np.zeros_like(metallic), roughness, metallic], axis=-1)
+        ),
+        metallicFactor=1.0,
+        roughnessFactor=1.0,
+        alphaMode="OPAQUE",
+        doubleSided=True,
+    )
+
+    vertices_np = out_vertices.cpu().numpy()
+    faces_np = out_faces.cpu().numpy()
+    uvs_np = out_uvs.cpu().numpy()
+    normals_np = out_normals.cpu().numpy()
+
+    vertices_np[:, 1], vertices_np[:, 2] = vertices_np[:, 2], -vertices_np[:, 1]
+    normals_np[:, 1], normals_np[:, 2] = normals_np[:, 2], -normals_np[:, 1]
+    uvs_np[:, 1] = 1 - uvs_np[:, 1]
+
+    return trimesh.Trimesh(
+        vertices=vertices_np,
+        faces=faces_np,
+        vertex_normals=normals_np,
+        process=False,
+        visual=trimesh.visual.TextureVisuals(uv=uvs_np, material=material),
+    )
 
 
 def export_glb_file(
@@ -1141,7 +1364,7 @@ def export_glb_file(
         torch.cuda.empty_cache()
 
     def _run_to_glb(dec: int, tex: int) -> Any:
-        return o_voxel.postprocess.to_glb(
+        return _solid_to_glb(
             vertices=mesh.vertices,
             faces=mesh.faces,
             attr_volume=mesh.attrs,
@@ -1154,7 +1377,6 @@ def export_glb_file(
             remesh=remesh,
             remesh_band=remesh_band,
             remesh_project=remesh_project,
-            use_tqdm=False,
         )
 
     try:
@@ -1200,10 +1422,10 @@ def export_glb_file(
                         ext.cuda()
 
     glb.apply_transform(PIXAL3D_GLB_ROT)
-    _heal_pbr_empty_voxel_texels(glb)
+    _ensure_opaque_pbr_alpha(glb)
     if front_hi_rgba is not None and front_camera_params is not None:
         _enhance_front_texture_gpu(glb, front_hi_rgba, front_camera_params)
-        _heal_pbr_empty_voxel_texels(glb)
+        _ensure_opaque_pbr_alpha(glb)
     glb.export(out_path, extension_webp=True)
     return os.path.getsize(out_path)
 
@@ -1327,8 +1549,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 1.0))
-    remesh_project = float(inp.get("remesh_project", 0.9))
+    remesh_band = float(inp.get("remesh_band", 1.2))
+    remesh_project = float(inp.get("remesh_project", 0.8))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
