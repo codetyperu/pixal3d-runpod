@@ -1154,18 +1154,8 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
         chunk = tets[s:s + _VOXEL_CHUNK]
         fv = tet_pts[chunk[:, tet_faces]]                                     # (n, 4, 3, 3)
         area[s:s + _VOXEL_CHUNK] = 0.5 * torch.cross(fv[:, :, 1] - fv[:, :, 0], fv[:, :, 2] - fv[:, :, 0], dim=-1).norm(dim=-1)
-        c_d = _udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[0]
-        in_cand = c_d < 0.88 * eps
-        if in_cand.any():
-            fc_pts = fv[in_cand.to(fv.device)].mean(2).reshape(-1, 3).to(tri_verts.dtype).to(device)
-            f_d = _udf_exact(fc_pts, tri_verts, tree=tree)[0].view(-1, 4).max(dim=1).values
-            sub_ok = torch.zeros_like(in_cand)
-            sub_ok[in_cand] = f_d < 1.15 * eps
-            shell[s:s + _VOXEL_CHUNK] = sub_ok.to(tets.device)
-            del fc_pts, f_d, sub_ok
-        else:
-            shell[s:s + _VOXEL_CHUNK] = False
-        del chunk, fv, c_d, in_cand
+        shell[s:s + _VOXEL_CHUNK] = (_udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[0] < 0.95 * eps).to(tets.device)
+        del chunk, fv
     hull = outside & ~shell
 
     # shell tets are solid, hull tets outside; the cut runs over face areas, (1 + fill)x higher between
@@ -1429,9 +1419,9 @@ def remesh_narrow_band_dc(
         d, closest_pts, closest_tri = _udf_exact(dual_verts, tri_verts_g, tree=_band_tree)
 
         if project_back > 0:
-            # Smooth short-range distance falloff prevents snapping across concave creases into sharp fins
-            w_back = float(project_back) * (1.0 - ((d - 0.5 * cell_size) / (1.1 * cell_size)).clamp(0.0, 1.0))[:, None]
-            dual_verts = dual_verts + w_back * (closest_pts - dual_verts)
+            # only verts near the input, not lids over openings closed in solid mode
+            back = (d <= 4.0 * cell_size)[:, None]
+            dual_verts = torch.where(back, torch.lerp(dual_verts, closest_pts, float(project_back)), dual_verts)
 
         if colors is not None:
             # barycentric-interpolate the input colors at the closest point

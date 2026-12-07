@@ -162,33 +162,85 @@ def _warm_dir_to_ram(dirs: List[str], skip_mv: bool = True) -> Dict[str, Any]:
     return {"files": len(files), "gb": gb, "sec": round(elapsed, 2), "mb_per_s": mb_s}
 
 
+def _has_alpha_cutout(img: Image.Image) -> bool:
+    """Returns True if image already carries a meaningful transparent background (>2% pixels)."""
+    if img.mode not in ("RGBA", "LA") and "transparency" not in img.info:
+        return False
+    rgba = img.convert("RGBA")
+    arr = np.asarray(rgba)
+    if arr.ndim != 3 or arr.shape[2] < 4:
+        return False
+    return float((arr[:, :, 3] < 240).mean()) > 0.02
+
+
+class _LazyBiRefNetRembg:
+    """Zero-boot-cost passthrough for pre-cut RGBA inputs with lazy ZhengPeng7/BiRefNet fallback for opaque images."""
+
+    def __init__(self, *args, **kwargs):
+        self._model = None
+
+    def to(self, device):
+        return self
+
+    def cuda(self):
+        return self
+
+    def cpu(self):
+        if self._model is not None:
+            self._model.cpu()
+        return self
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        if _has_alpha_cutout(image):
+            return image.convert("RGBA")
+
+        from transformers import AutoModelForImageSegmentation
+
+        if self._model is None:
+            print("[pixal3d] Opaque input lacks alpha — lazy-loading ZhengPeng7/BiRefNet...", flush=True)
+            self._model = AutoModelForImageSegmentation.from_pretrained(
+                "ZhengPeng7/BiRefNet",
+                trust_remote_code=True,
+            ).eval()
+
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        orig_w, orig_h = image.size
+        rgb_1024 = image.convert("RGB").resize((1024, 1024), Image.Resampling.BILINEAR)
+        arr = np.asarray(rgb_1024, dtype=np.float32) / 255.0
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        arr = (arr - mean) / std
+        x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(dev)
+        try:
+            self._model.to(dev)
+            with torch.inference_mode():
+                preds = self._model(x)[-1].sigmoid().detach().cpu()[0, 0].numpy()
+        finally:
+            self._model.cpu()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        mask_u8 = np.clip(preds * 255.0, 0, 255).astype(np.uint8)
+        mask_pil = Image.fromarray(mask_u8, mode="L").resize((orig_w, orig_h), Image.Resampling.BILINEAR)
+        rgba = image.convert("RGBA")
+        rgba.putalpha(mask_pil)
+        return rgba
+
+
+_LAZY_REMBG_INSTANCE = _LazyBiRefNetRembg()
+
+
 def _install_noop_rembg_patch() -> None:
     if os.environ.get("DISABLE_REMBG", "1") != "1":
         return
 
-    class _PassthroughRembg:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def to(self, device):
-            return self
-
-        def cuda(self):
-            return self
-
-        def cpu(self):
-            return self
-
-        def __call__(self, image: Image.Image) -> Image.Image:
-            return image.convert("RGBA")
-
     for mod_name in ("pixal3d.pipelines.rembg", "trellis2.pipelines.rembg"):
         try:
             mod = __import__(mod_name, fromlist=["BiRefNet"])
-            mod.BiRefNet = _PassthroughRembg
+            mod.BiRefNet = _LazyBiRefNetRembg
         except Exception:
             pass
-    print("[pixal3d] Disabled BiRefNet rembg (external alpha cutout mode)", flush=True)
+    print("[pixal3d] Installed lazy BiRefNet rembg (fast external-alpha passthrough + opaque fallback)", flush=True)
 
 
 def _resolve_model_dir() -> str:
@@ -1017,6 +1069,9 @@ def _enhance_front_texture_gpu(
             valid_base = base_rgb[uv_mask]
 
         cand_base = valid_base[front_cand]
+        luma_photo = 0.299 * s_rgb[:, 0] + 0.587 * s_rgb[:, 1] + 0.114 * s_rgb[:, 2]
+        luma_base = 0.299 * cand_base[:, 0] + 0.587 * cand_base[:, 1] + 0.114 * cand_base[:, 2]
+        w = w * (1.0 - _smoothstep_tensor(0.18, 0.34, (luma_photo - luma_base).abs()))
         valid_base[front_cand] = cand_base * (1.0 - w.unsqueeze(-1)) + s_rgb * w.unsqueeze(-1)
         base_rgb[uv_mask] = valid_base
 
@@ -1306,8 +1361,8 @@ def _solid_to_glb(
     decimation_target: int,
     texture_size: int,
     remesh: bool = True,
-    remesh_band: float = 1.2,
-    remesh_project: float = 0.55,
+    remesh_band: float = 1.0,
+    remesh_project: float = 0.0,
 ) -> Any:
     """
     Watertight solid GLB extractor combining:
@@ -1356,9 +1411,9 @@ def _solid_to_glb(
 
             t_rem = time.time()
             dc_res = min(full_res, 512)
-            dc_band = max(float(remesh_band), 1.2)
+            dc_band = max(float(remesh_band), 1.0)
             rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
-            eff_proj = min(float(remesh_project), 0.60)
+            eff_proj = max(0.0, min(float(remesh_project), 0.50))
             solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
                 vertices,
                 faces.long(),
@@ -1749,8 +1804,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 1.2))
-    remesh_project = float(inp.get("remesh_project", 0.55))
+    remesh_band = float(inp.get("remesh_band", 1.0))
+    remesh_project = float(inp.get("remesh_project", 0.0))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
@@ -1827,6 +1882,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         else:
             raw_img = load_input_image(inp.get("image", ""))
             pipeline = get_single_pipeline()
+            if not _has_alpha_cutout(raw_img):
+                rembg = getattr(pipeline, "rembg_model", None) or _LAZY_REMBG_INSTANCE
+                raw_img = rembg(raw_img)
             img_prep = pipeline.preprocess_image(raw_img)
             camera_params = _estimate_camera_params(img_prep, manual_fov=manual_fov)
             if bool(inp.get("enhance_front_texture", True)):
