@@ -420,6 +420,68 @@ def _install_sparse_proj_patch() -> None:
     print("[pixal3d] Installed exact O(K) sparse voxel back-projection patch (saves ~19.7 GiB VRAM)", flush=True)
 
 
+_SAFE_DECODE_PATCHED = False
+
+
+def _install_safe_decode_patch() -> None:
+    """Offload flow transformers & image encoders to CPU before decode_latent so CuMesh fill_holes & 4K export never OOM on 32 GB GPUs (especially 4-view MV)."""
+    global _SAFE_DECODE_PATCHED
+    if _SAFE_DECODE_PATCHED:
+        return
+
+    orig_decode_latent = Pixal3DImageTo3DPipeline.decode_latent
+
+    def _safe_decode_latent(self, shape_slat, tex_slat, resolution: int):
+        if not getattr(self, "low_vram", False) and torch.cuda.is_available():
+            offloaded = []
+            try:
+                for name, mod in getattr(self, "models", {}).items():
+                    if name in ("shape_slat_decoder", "tex_slat_decoder"):
+                        continue
+                    if mod is not None and hasattr(mod, "cpu"):
+                        mod.cpu()
+                        offloaded.append(name)
+                _offload_cond_extractors(self)
+                gc.collect()
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+                print(
+                    f"[pixal3d] Offloaded {len(offloaded)} flow models + encoders before decode_latent (res={resolution})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[pixal3d] Pre-decode offload notice: {exc}", flush=True)
+        res = orig_decode_latent(self, shape_slat, tex_slat, resolution)
+        if not getattr(self, "low_vram", False) and torch.cuda.is_available():
+            try:
+                for name in ("shape_slat_decoder", "tex_slat_decoder"):
+                    mod = getattr(self, "models", {}).get(name)
+                    if mod is not None and hasattr(mod, "cpu"):
+                        mod.cpu()
+                gc.collect()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        return res
+
+    Pixal3DImageTo3DPipeline.decode_latent = _safe_decode_latent
+    _SAFE_DECODE_PATCHED = True
+    print("[pixal3d] Installed pre-decode VRAM offload patch (prevents 4-view CuMesh OOM)", flush=True)
+
+
+def _restore_pipeline_to_gpu(pipe: Any) -> None:
+    if pipe is None or getattr(pipe, "low_vram", True) or not torch.cuda.is_available():
+        return
+    try:
+        pipe.cuda()
+        for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
+            ext = getattr(pipe, f"image_cond_model_{k}", None)
+            if ext is not None:
+                ext.cuda()
+    except Exception as exc:
+        print(f"[pixal3d] Pipeline GPU restore notice: {exc}", flush=True)
+
+
 def _use_low_vram() -> bool:
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
     force_low = os.environ.get("PIXAL3D_LOW_VRAM", "0") == "1"
@@ -430,12 +492,15 @@ def get_single_pipeline() -> Pixal3DImageTo3DPipeline:
     global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE, _BOOT_METRICS
     low_vram = _use_low_vram()
     _install_sparse_proj_patch()
+    _install_safe_decode_patch()
 
     # Offload MV pipeline from GPU if active so both never collide in 32 GB VRAM
     if _MV_PIPE is not None and _ACTIVE_GPU_MODE == "mv":
         _MV_PIPE.cpu()
         _offload_cond_extractors(_MV_PIPE)
+        gc.collect()
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
     if _SINGLE_PIPE is None:
         t0 = time.time()
@@ -479,11 +544,14 @@ def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
     global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE
     low_vram = _use_low_vram()
     _install_sparse_proj_patch()
+    _install_safe_decode_patch()
 
     if _SINGLE_PIPE is not None and _ACTIVE_GPU_MODE == "single":
         _SINGLE_PIPE.cpu()
         _offload_cond_extractors(_SINGLE_PIPE)
+        gc.collect()
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
     if _MV_PIPE is None:
         _install_noop_rembg_patch()
@@ -882,7 +950,7 @@ def _install_solid_remesh_patch() -> None:
             step = grid_extent / float(R - 1)
             grid_origin = center.to(device=device, dtype=torch.float32) - 0.5 * grid_extent
 
-            r_close_vox = max(2.2, min(4.5, float(band)))
+            r_close_vox = max(1.8, min(3.5, float(band)))
             r_close = r_close_vox * step
 
             lin = torch.linspace(0.0, grid_extent, R, device=device, dtype=torch.float32)
@@ -923,8 +991,8 @@ def _install_solid_remesh_patch() -> None:
             # 1. 6-ray enclosure fills the core interior even if the raw shell has wide gaps/open base
             solid_u8 = torch.maximum(shell_u8, _enclose6_gpu(shell_u8))
             del shell_u8
-            # 2. GPU 3D morphological closing (r=5 vox) seals residual surface slits without bloating outer silhouette
-            solid_u8 = _morph_close_gpu(solid_u8, radius=5)
+            # 2. Gentle GPU 3D morphological closing (r=2 vox) seals micro-pinholes without bridging facial features (eyes/nose)
+            solid_u8 = _morph_close_gpu(solid_u8, radius=2)
             # 3. Second 6-ray pass closes any remaining pockets behind sealed slits
             solid_u8 = torch.maximum(solid_u8, _enclose6_gpu(solid_u8))
 
@@ -967,10 +1035,10 @@ def _install_solid_remesh_patch() -> None:
             # Smooth Euclidean Signed Distance Field (<0 inside solid, >0 outside air)
             edt_out = ndimage.distance_transform_edt(~filled_np).astype(np.float32)
             edt_in = ndimage.distance_transform_edt(filled_np).astype(np.float32)
-            undo_vox = r_close_vox * 0.75
+            undo_vox = r_close_vox * 0.85
             sdf_vox = np.where(filled_np, -edt_in + 0.5, edt_out - 0.5) + undo_vox
             del edt_out, edt_in, filled_np
-            sdf_vox = ndimage.gaussian_filter(sdf_vox, sigma=0.6)
+            sdf_vox = ndimage.gaussian_filter(sdf_vox, sigma=0.5)
             sdf_world = (sdf_vox * step).astype(np.float32)
             del sdf_vox
 
@@ -1141,7 +1209,7 @@ def _install_solid_remesh_patch() -> None:
                 dist_orig, face_id, uvw = bvh.unsigned_distance(mesh_vertices, return_uvw=True)
                 orig_tri_verts = vertices[faces[face_id.long()]]
                 projected_verts = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
-                blend = (1.0 - (dist_orig / (1.8 * step)).clamp(0.0, 1.0)).unsqueeze(-1)
+                blend = (1.0 - (dist_orig / (3.0 * step)).clamp(0.0, 1.0)).unsqueeze(-1)
                 mesh_vertices = mesh_vertices - (float(project_back) * blend) * (mesh_vertices - projected_verts)
 
             print(
@@ -1181,12 +1249,12 @@ def export_glb_file(
         torch.cuda.empty_cache()
 
     _install_solid_remesh_patch()
-    clean_verts, clean_faces = _preclean_and_seal_raw_mesh(mesh.vertices, mesh.faces)
 
     def _run_to_glb(dec: int, tex: int) -> Any:
+        # Pass ORIGINAL raw mesh.vertices/faces so BVH only contains occupied attr_volume triangles (no white/grey empty-voxel fill_holes patches!)
         return o_voxel.postprocess.to_glb(
-            vertices=clean_verts,
-            faces=clean_faces,
+            vertices=mesh.vertices,
+            faces=mesh.faces,
             attr_volume=mesh.attrs,
             coords=mesh.coords,
             attr_layout=attr_layout,
@@ -1368,8 +1436,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 2.8))
-    remesh_project = float(inp.get("remesh_project", 0.9))
+    remesh_band = float(inp.get("remesh_band", 2.0))
+    remesh_project = float(inp.get("remesh_project", 0.95))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
@@ -1567,6 +1635,12 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        try:
+            if "pipeline" in locals() and pipeline is not None:
+                _restore_pipeline_to_gpu(pipeline)
+        except Exception:
+            pass
         try:
             import shutil
 
