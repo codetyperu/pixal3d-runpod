@@ -818,6 +818,322 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     )
 
 
+def _preclean_and_seal_raw_mesh(vertices: torch.Tensor, faces: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Clean duplicate/non-manifold faces and seal open boundary holes before solid remeshing."""
+    try:
+        import cumesh
+
+        v_in = vertices.cuda().float().contiguous()
+        f_in = faces.cuda().int().contiguous()
+        cm = cumesh.CuMesh()
+        cm.init(v_in, f_in)
+        orig_f = int(cm.num_faces)
+        for max_perim in (0.06, 0.25):
+            cm.remove_duplicate_faces()
+            cm.repair_non_manifold_edges()
+            cm.remove_small_connected_components(1e-4)
+            cm.fill_holes(max_hole_perimeter=max_perim)
+        cm.unify_face_orientations()
+        v_out, f_out = cm.read()
+        if v_out.shape[0] > 0 and f_out.shape[0] > 0:
+            print(f"[pixal3d] Pre-cleaned raw mesh: {orig_f} -> {int(f_out.shape[0])} faces", flush=True)
+            return v_out, f_out
+    except Exception as exc:
+        print(f"[pixal3d] Pre-clean skipped ({exc}); using raw mesh", flush=True)
+    return vertices, faces
+
+
+_SOLID_REMESH_PATCHED = False
+
+
+def _install_solid_remesh_patch() -> None:
+    """Replace narrow-band UDF remeshing with solid flood-filled SDF Dual Contouring to eliminate micro-tunnels and hollow double walls."""
+    global _SOLID_REMESH_PATCHED
+    if _SOLID_REMESH_PATCHED or os.environ.get("DISABLE_SOLID_REMESH", "0") == "1":
+        return
+
+    import cumesh
+    import cumesh.remeshing as remesh_mod
+    import torch.nn.functional as F
+    from scipy import ndimage
+
+    orig_remesh_dc = remesh_mod.remesh_narrow_band_dc
+
+    def _solid_watertight_remesh_dc(
+        vertices: torch.Tensor,
+        faces: torch.Tensor,
+        center: torch.Tensor,
+        scale: float,
+        resolution: int,
+        band: float = 2.8,
+        project_back: float = 0.9,
+        verbose: bool = False,
+        bvh=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        t0 = time.time()
+        try:
+            device = vertices.device
+            if bvh is None:
+                bvh = cumesh.cuBVH(vertices, faces)
+
+            R = 256
+            pad_vox = 8
+            grid_extent = float(scale) * (R - 1) / float(R - 2 * pad_vox)
+            step = grid_extent / float(R - 1)
+            grid_origin = center.to(device=device, dtype=torch.float32) - 0.5 * grid_extent
+
+            r_close_vox = max(2.2, min(4.5, float(band)))
+            r_close = r_close_vox * step
+
+            lin = torch.linspace(0.0, grid_extent, R, device=device, dtype=torch.float32)
+            yy, zz = torch.meshgrid(lin, lin, indexing="ij")
+            yy_flat = yy.reshape(-1)
+            zz_flat = zz.reshape(-1)
+            slice_pts = R * R
+
+            shell_np = np.zeros((R, R, R), dtype=bool)
+            x_chunk = 16
+            for x0 in range(0, R, x_chunk):
+                x1 = min(R, x0 + x_chunk)
+                nx = x1 - x0
+                xs = lin[x0:x1].repeat_interleave(slice_pts)
+                ys = yy_flat.repeat(nx)
+                zs = zz_flat.repeat(nx)
+                pts = torch.stack([xs, ys, zs], dim=-1) + grid_origin
+                d = bvh.unsigned_distance(pts)[0]
+                shell_np[x0:x1] = (d <= r_close).reshape(nx, R, R).cpu().numpy()
+
+            # Guarantee exterior air connects cleanly around all 6 boundary faces
+            shell_np[:2, :, :] = False
+            shell_np[-2:, :, :] = False
+            shell_np[:, :2, :] = False
+            shell_np[:, -2:, :] = False
+            shell_np[:, :, :2] = False
+            shell_np[:, :, -2:] = False
+
+            # 6-connected exterior flood-fill: everything unreachable from outside becomes solid interior
+            air_labels, _ = ndimage.label(~shell_np)
+            ext_label = int(air_labels[0, 0, 0])
+            filled_np = air_labels != ext_label
+            del air_labels, shell_np
+
+            total_solid = int(filled_np.sum())
+            if total_solid < 100:
+                print("[pixal3d] Solid remesh: empty voxel fill, falling back to original DC", flush=True)
+                return orig_remesh_dc(
+                    vertices, faces, center, scale, resolution,
+                    band=band, project_back=project_back, verbose=verbose, bvh=bvh,
+                )
+
+            # Drop tiny floating debris islands (< 0.5% of main solid volume)
+            solid_labels, n_solid = ndimage.label(filled_np)
+            if n_solid > 1:
+                counts = np.bincount(solid_labels.ravel())
+                counts[0] = 0
+                max_cnt = int(counts.max())
+                keep_mask = counts >= max(32, int(max_cnt * 0.005))
+                keep_mask[0] = False
+                filled_np = keep_mask[solid_labels]
+            del solid_labels
+
+            # Smooth Euclidean Signed Distance Field (<0 inside solid, >0 outside air)
+            edt_out = ndimage.distance_transform_edt(~filled_np).astype(np.float32)
+            edt_in = ndimage.distance_transform_edt(filled_np).astype(np.float32)
+            undo_vox = r_close_vox * 0.75
+            sdf_vox = np.where(filled_np, -edt_in + 0.5, edt_out - 0.5) + undo_vox
+            del edt_out, edt_in, filled_np
+            sdf_vox = ndimage.gaussian_filter(sdf_vox, sigma=0.6)
+            sdf_world = (sdf_vox * step).astype(np.float32)
+            del sdf_vox
+
+            # grid_sample expects (1, 1, D=Z, H=Y, W=X) with grid coords in (x, y, z)
+            sdf_tex = (
+                torch.from_numpy(sdf_world)
+                .permute(2, 1, 0)
+                .contiguous()
+                .unsqueeze(0)
+                .unsqueeze(0)
+                .to(device=device)
+            )
+            del sdf_world
+
+            def _sample_sdf(pts_xyz: torch.Tensor) -> torch.Tensor:
+                norm = ((pts_xyz - grid_origin) / grid_extent) * 2.0 - 1.0
+                n = pts_xyz.shape[0]
+                out = torch.empty((n,), dtype=torch.float32, device=device)
+                chunk = 2_000_000
+                for s in range(0, n, chunk):
+                    e = min(n, s + chunk)
+                    g = norm[s:e].view(1, 1, 1, e - s, 3)
+                    out[s:e] = F.grid_sample(
+                        sdf_tex, g, mode="bilinear", padding_mode="border", align_corners=True
+                    ).view(-1)
+                return out
+
+            # Cap DC grid at 512^3 (0.2% resolution, 4x faster, then distance-gated project_back restores 1024^3 crispness)
+            dc_res = 512 if int(resolution) >= 512 else int(resolution)
+            base_res = dc_res
+            while base_res > 32 and base_res % 2 == 0:
+                base_res //= 2
+
+            OFFSETS = torch.tensor(
+                [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]],
+                dtype=torch.int32,
+                device=device,
+            )
+            edge_neighbor_voxel_offset = torch.tensor(
+                [
+                    [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+                    [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
+                    [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
+                ],
+                dtype=torch.int32,
+                device=device,
+            ).unsqueeze(0)
+            quad_split_1_n = torch.tensor([0, 1, 2, 0, 2, 3], dtype=torch.long, device=device)
+            quad_split_1_p = torch.tensor([0, 2, 1, 0, 3, 2], dtype=torch.long, device=device)
+            quad_split_2_n = torch.tensor([0, 1, 3, 3, 1, 2], dtype=torch.long, device=device)
+            quad_split_2_p = torch.tensor([0, 3, 1, 3, 2, 1], dtype=torch.long, device=device)
+
+            coords = torch.stack(
+                torch.meshgrid(
+                    torch.arange(base_res, device=device),
+                    torch.arange(base_res, device=device),
+                    torch.arange(base_res, device=device),
+                    indexing="ij",
+                ),
+                dim=-1,
+            ).int().reshape(-1, 3)
+
+            while True:
+                cell_size = float(scale) / float(base_res)
+                pts = ((coords.float() + 0.5) / float(base_res) - 0.5) * float(scale) + center.to(device)
+                dists = torch.abs(_sample_sdf(pts))
+                coords = coords[dists < 0.95 * cell_size]
+                if base_res >= dc_res:
+                    break
+                base_res *= 2
+                coords = (coords * 2).unsqueeze(1) + OFFSETS.unsqueeze(0)
+                coords = coords.reshape(-1, 3)
+
+            Nvox = int(coords.shape[0])
+            if Nvox == 0:
+                print("[pixal3d] Solid remesh: 0 active voxels, falling back to original DC", flush=True)
+                return orig_remesh_dc(
+                    vertices, faces, center, scale, resolution,
+                    band=band, project_back=project_back, verbose=verbose, bvh=bvh,
+                )
+
+            hashmap_vox = remesh_mod._init_hashmap(dc_res, 2 * Nvox, device)
+            cumesh._C.hashmap_insert_3d_idx_as_val_cuda(
+                *hashmap_vox,
+                torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=1),
+                dc_res, dc_res, dc_res,
+            )
+
+            coords = coords.contiguous()
+            grid_verts = cumesh._C.get_sparse_voxel_grid_active_vertices(
+                *hashmap_vox, coords, dc_res, dc_res, dc_res
+            )
+            Nvert = int(grid_verts.shape[0])
+            pts_vert = (grid_verts.float() / float(dc_res) - 0.5) * float(scale) + center.to(device)
+            distances_vert = _sample_sdf(pts_vert)
+            del sdf_tex
+
+            hashmap_vert = remesh_mod._init_hashmap(dc_res + 1, 2 * Nvert, device)
+            cumesh._C.hashmap_insert_3d_idx_as_val_cuda(
+                *hashmap_vert,
+                torch.cat([torch.zeros_like(grid_verts[:, :1]), grid_verts], dim=1),
+                dc_res + 1, dc_res + 1, dc_res + 1,
+            )
+
+            dual_verts, intersected = cumesh._C.simple_dual_contour(
+                *hashmap_vert, coords, distances_vert, dc_res + 1, dc_res + 1, dc_res + 1
+            )
+
+            edge_neighbor_voxel = coords.reshape(Nvox, 1, 1, 3) + edge_neighbor_voxel_offset
+            connected_voxel = edge_neighbor_voxel[intersected != 0]
+            intersected = intersected[intersected != 0]
+            M = int(connected_voxel.shape[0])
+            connected_voxel_hash_key = torch.cat(
+                [torch.zeros((M * 4, 1), dtype=torch.int, device=device), connected_voxel.reshape(-1, 3)],
+                dim=1,
+            )
+            connected_voxel_indices = cumesh._C.hashmap_lookup_3d_cuda(
+                *hashmap_vox, connected_voxel_hash_key, dc_res, dc_res, dc_res
+            ).reshape(M, 4).int()
+            connected_voxel_valid = (connected_voxel_indices != 0xFFFFFFFF).all(dim=1)
+            quad_indices = connected_voxel_indices[connected_voxel_valid].int()
+            intersected_dir = intersected[connected_voxel_valid].int()
+
+            unique_verts = torch.unique(quad_indices.reshape(-1))
+            dual_verts = dual_verts[unique_verts]
+            vert_map = torch.zeros((Nvox,), dtype=torch.int32, device=device)
+            vert_map[unique_verts] = torch.arange(unique_verts.shape[0], dtype=torch.int32, device=device)
+            quad_indices = vert_map[quad_indices]
+
+            mesh_vertices = (dual_verts / float(dc_res) - 0.5) * float(scale) + center.to(device)
+            attempt_0 = torch.where(
+                (intersected_dir == 1).unsqueeze(1),
+                quad_indices[:, quad_split_1_p],
+                quad_indices[:, quad_split_1_n],
+            )
+            n0 = torch.cross(
+                mesh_vertices[attempt_0[:, 1]] - mesh_vertices[attempt_0[:, 0]],
+                mesh_vertices[attempt_0[:, 2]] - mesh_vertices[attempt_0[:, 0]],
+                dim=1,
+            )
+            n1 = torch.cross(
+                mesh_vertices[attempt_0[:, 2]] - mesh_vertices[attempt_0[:, 1]],
+                mesh_vertices[attempt_0[:, 3]] - mesh_vertices[attempt_0[:, 1]],
+                dim=1,
+            )
+            align0 = (n0 * n1).sum(dim=1).abs()
+
+            attempt_1 = torch.where(
+                (intersected_dir == 1).unsqueeze(1),
+                quad_indices[:, quad_split_2_p],
+                quad_indices[:, quad_split_2_n],
+            )
+            n0 = torch.cross(
+                mesh_vertices[attempt_1[:, 1]] - mesh_vertices[attempt_1[:, 0]],
+                mesh_vertices[attempt_1[:, 2]] - mesh_vertices[attempt_1[:, 0]],
+                dim=1,
+            )
+            n1 = torch.cross(
+                mesh_vertices[attempt_1[:, 2]] - mesh_vertices[attempt_1[:, 1]],
+                mesh_vertices[attempt_1[:, 3]] - mesh_vertices[attempt_1[:, 1]],
+                dim=1,
+            )
+            align1 = (n0 * n1).sum(dim=1).abs()
+            mesh_triangles = torch.where((align0 > align1).unsqueeze(1), attempt_0, attempt_1).reshape(-1, 3)
+
+            # Distance-gated projection: snap real geometry back to crisp 1024^3 surface, keep sealed pinhole caps smooth
+            if project_back > 0:
+                dist_orig, face_id, uvw = bvh.unsigned_distance(mesh_vertices, return_uvw=True)
+                orig_tri_verts = vertices[faces[face_id.long()]]
+                projected_verts = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+                blend = (1.0 - (dist_orig / (1.8 * step)).clamp(0.0, 1.0)).unsqueeze(-1)
+                mesh_vertices = mesh_vertices - (float(project_back) * blend) * (mesh_vertices - projected_verts)
+
+            print(
+                f"[pixal3d] Solid watertight remesh ({R}^3 closing r={r_close_vox:.1f} -> {dc_res}^3 DC): "
+                f"{int(mesh_vertices.shape[0])} verts, {int(mesh_triangles.shape[0])} faces in {time.time() - t0:.2f}s",
+                flush=True,
+            )
+            return mesh_vertices.float().contiguous(), mesh_triangles.int().contiguous()
+        except Exception as exc:
+            print(f"[pixal3d] Solid remesh failed ({type(exc).__name__}: {exc}); falling back to original DC", flush=True)
+            return orig_remesh_dc(
+                vertices, faces, center, scale, resolution,
+                band=band, project_back=project_back, verbose=verbose, bvh=bvh,
+            )
+
+    remesh_mod.remesh_narrow_band_dc = _solid_watertight_remesh_dc
+    _SOLID_REMESH_PATCHED = True
+    print("[pixal3d] Installed solid watertight flood-fill SDF remesher (eliminates pinholes & inner cavity)", flush=True)
+
+
 def export_glb_file(
     mesh: Any,
     grid_size: Any,
@@ -836,10 +1152,13 @@ def export_glb_file(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    _install_solid_remesh_patch()
+    clean_verts, clean_faces = _preclean_and_seal_raw_mesh(mesh.vertices, mesh.faces)
+
     def _run_to_glb(dec: int, tex: int) -> Any:
         return o_voxel.postprocess.to_glb(
-            vertices=mesh.vertices,
-            faces=mesh.faces,
+            vertices=clean_verts,
+            faces=clean_faces,
             attr_volume=mesh.attrs,
             coords=mesh.coords,
             attr_layout=attr_layout,
@@ -1021,8 +1340,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 1))
-    remesh_project = float(inp.get("remesh_project", 0))
+    remesh_band = float(inp.get("remesh_band", 2.8))
+    remesh_project = float(inp.get("remesh_project", 0.9))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
