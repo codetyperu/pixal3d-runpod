@@ -527,16 +527,16 @@ def _install_sparse_structure_cleanup_patch() -> None:
         try:
             t0 = time.time()
             arr = decoded[:, 0].detach().cpu().numpy().astype(bool)
-            total_added = 0
+            before_vox = int(arr.sum())
             for b in range(arr.shape[0]):
-                cleaned_b, added_b = _clean_occupancy_grid_3d(
-                    arr[b], max_hole_area=9, min_component_voxels=8
+                cleaned_b, _ = _clean_occupancy_grid_3d(
+                    arr[b], max_hole_area=0, min_component_voxels=8
                 )
                 arr[b] = cleaned_b
-                total_added += added_b
+            removed_vox = before_vox - int(arr.sum())
             decoded = torch.from_numpy(arr[:, None]).to(device=decoded.device, dtype=torch.bool)
             print(
-                f"[pixal3d] Stage-1 sparse structure cleanup (64^3): +{total_added} pinhole voxels in {(time.time() - t0) * 1000:.1f}ms",
+                f"[pixal3d] Stage-1 3D floating-dust cleanup (64^3): -{removed_vox} noise voxels in {(time.time() - t0) * 1000:.1f}ms",
                 flush=True,
             )
         except Exception as exc:
@@ -554,54 +554,8 @@ def _install_sparse_structure_cleanup_patch() -> None:
 
 
 def _wrap_decoder_upsample_cleanup(pipe: Any) -> None:
-    """
-    Wraps `shape_slat_decoder.upsample` (Stage 3a, LR 512 -> HR 96^3 token grid) to seal
-    1..4-token enclosed pinholes before HR shape & HR texture flow sampling, so both
-    `shape_slat_flow_model_1024` and `tex_slat_flow_model_1024` populate real detail & color there.
-    """
-    decoder = getattr(pipe, "models", {}).get("shape_slat_decoder")
-    if decoder is None or getattr(decoder, "_stlonline_upsample_wrapped", False):
-        return
-
-    orig_upsample = decoder.upsample
-
-    def _cleaned_upsample(slat: Any, upsample_times: int = 4) -> torch.Tensor:
-        hr_coords = orig_upsample(slat, upsample_times=upsample_times)
-        try:
-            if hr_coords.ndim == 2 and hr_coords.shape[1] == 4 and hr_coords.shape[0] > 64:
-                t0 = time.time()
-                grid_res = 96
-                q96 = ((hr_coords[:, 1:].float() + 0.5) / 512.0 * (grid_res - 1)).round().clamp(0, grid_res - 1).int()
-                b_vals = hr_coords[:, 0].unique()
-                extra_batches = []
-                added_tokens = 0
-                for b_val in b_vals:
-                    b_mask = hr_coords[:, 0] == b_val
-                    pts = q96[b_mask].detach().cpu().numpy()
-                    occ = np.zeros((grid_res, grid_res, grid_res), dtype=bool)
-                    occ[pts[:, 0], pts[:, 1], pts[:, 2]] = True
-                    cleaned, _ = _clean_occupancy_grid_3d(occ, max_hole_area=4, min_component_voxels=0)
-                    added_mask = cleaned & (~occ)
-                    n_add = int(added_mask.sum())
-                    if 0 < n_add <= 2500:
-                        add_zyx = np.argwhere(added_mask)
-                        add_t = torch.from_numpy(add_zyx).to(device=hr_coords.device, dtype=torch.float32)
-                        add_512 = torch.round(add_t / float(grid_res - 1) * 512.0 - 0.5).clamp(0, 511).to(dtype=hr_coords.dtype)
-                        b_col = torch.full((n_add, 1), int(b_val.item()), device=hr_coords.device, dtype=hr_coords.dtype)
-                        extra_batches.append(torch.cat([b_col, add_512], dim=1))
-                        added_tokens += n_add
-                if extra_batches:
-                    hr_coords = torch.cat([hr_coords, *extra_batches], dim=0)
-                print(
-                    f"[pixal3d] Stage-3a HR token pinhole cleanup (96^3): +{added_tokens} tokens in {(time.time() - t0) * 1000:.1f}ms",
-                    flush=True,
-                )
-        except Exception as exc:
-            print(f"[pixal3d] Stage-3a HR cleanup notice: {exc}", flush=True)
-        return hr_coords
-
-    decoder.upsample = _cleaned_upsample
-    decoder._stlonline_upsample_wrapped = True
+    """Deprecated 2D-slice 96^3 token hole filler; CelloCut 512^3 solid DC handles hairline sealing without bridging facial creases."""
+    return
 
 
 def _install_safe_decode_patch() -> None:
@@ -891,11 +845,12 @@ def _enhance_front_texture_gpu(
     glb: Any,
     hi_rgba: Optional[Image.Image],
     camera_params: Optional[Dict[str, float]],
+    is_mv: bool = False,
 ) -> None:
     """
-    Projects sharp 2K photographic detail (eyes, pupils, sclera, teeth, fine outfit patterns)
-    onto camera-visible front surfaces with Z-buffer occlusion, soft depth-shadow penumbra,
-    global 3D albedo white-balance harmonization, and smooth grazing-angle feathering.
+    Projects sharp 2K photographic detail onto camera-visible front surfaces with Z-buffer
+    occlusion, widened depth-jump penumbra (kernel=7), bounded silhouette auto-registration,
+    global 3D albedo white-balance harmonization, and strict grazing-angle feathering for MV.
     """
     if hi_rgba is None or not camera_params:
         return
@@ -958,8 +913,8 @@ def _enhance_front_texture_gpu(
 
         z_min_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, 1e9)).unsqueeze(0).unsqueeze(0)
         z_max_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, -1e9)).unsqueeze(0).unsqueeze(0)
-        z_min = -F.max_pool2d(-z_min_src, kernel_size=3, stride=1, padding=1)
-        z_max = F.max_pool2d(z_max_src, kernel_size=3, stride=1, padding=1)
+        z_min = -F.max_pool2d(-z_min_src, kernel_size=7, stride=1, padding=3)
+        z_max = F.max_pool2d(z_max_src, kernel_size=7, stride=1, padding=3)
         jump = torch.where(z_max > -1e8, (z_max - z_min).clamp(min=0.0), torch.zeros_like(z_min))
         smooth_edge_w = 1.0 - _smoothstep_tensor(0.012, 0.032, jump)
         for _ in range(5):
@@ -994,34 +949,62 @@ def _enhance_front_texture_gpu(
         ray_dir = F.normalize(torch.stack([-pmx, -pmy, cam_dist - pmz], dim=-1), dim=-1)
         cos_theta = (p_nrm * ray_dir).sum(dim=-1)
 
-        front_cand = cos_theta > 0.25
+        cos_cut = 0.58 if is_mv else 0.38
+        ang_hi = 0.82 if is_mv else 0.70
+        max_proj_w = 0.85 if is_mv else 0.95
+
+        front_cand = cos_theta > cos_cut
         if int(front_cand.sum().item()) < 64:
             return
 
         p_depth = (cam_dist - pmz[front_cand]).clamp(min=0.05)
         pu = 0.5 + pmx[front_cand] / (2.0 * p_depth * tan_half)
         pv = 0.5 - pmy[front_cand] / (2.0 * p_depth * tan_half)
-        grid = torch.stack([pu * 2.0 - 1.0, pv * 2.0 - 1.0], dim=-1).view(1, -1, 1, 2)
 
-        packed_2d = torch.cat([photo_rgb, eroded_a, smooth_edge_w], dim=1)
-        sampled = F.grid_sample(packed_2d, grid, mode="bilinear", align_corners=False, padding_mode="border")[0, :, :, 0].T
-        sampled_zmin = F.grid_sample(z_min, grid, mode="nearest", align_corners=False, padding_mode="border")[0, 0, :, 0]
+        pu_photo, pv_photo = pu, pv
+        photo_fg = alpha_t[0, 0] > 0.5
+        if int(cam_hit.sum().item()) > 2000 and int(photo_fg.sum().item()) > 2000:
+            my_idx, mx_idx = torch.where(cam_hit)
+            py_idx, px_idx = torch.where(photo_fg)
+            denom_res = float(proj_res - 1)
+            u0_m, u1_m = float(mx_idx.min().item()) / denom_res, float(mx_idx.max().item()) / denom_res
+            v0_m, v1_m = float(my_idx.min().item()) / denom_res, float(my_idx.max().item()) / denom_res
+            u0_p, u1_p = float(px_idx.min().item()) / denom_res, float(px_idx.max().item()) / denom_res
+            v0_p, v1_p = float(py_idx.min().item()) / denom_res, float(py_idx.max().item()) / denom_res
+            sx = (u1_p - u0_p) / max(1e-4, u1_m - u0_m)
+            sy = (v1_p - v0_p) / max(1e-4, v1_m - v0_m)
+            cx_m, cy_m = 0.5 * (u0_m + u1_m), 0.5 * (v0_m + v1_m)
+            cx_p, cy_p = 0.5 * (u0_p + u1_p), 0.5 * (v0_p + v1_p)
+            if 0.92 <= sx <= 1.08 and 0.92 <= sy <= 1.08 and abs(cx_p - cx_m) <= 0.06 and abs(cy_p - cy_m) <= 0.06:
+                pu_photo = (pu - cx_m) * sx + cx_p
+                pv_photo = (pv - cy_m) * sy + cy_p
+                print(
+                    f"[pixal3d] Front projection auto-reg: scale=({sx:.3f},{sy:.3f}) shift=({cx_p - cx_m:+.4f},{cy_p - cy_m:+.4f})",
+                    flush=True,
+                )
 
-        s_rgb = sampled[:, :3].clamp(0.0, 1.0)
-        s_era = sampled[:, 3]
-        s_ew = sampled[:, 4]
+        grid_3d = torch.stack([pu * 2.0 - 1.0, pv * 2.0 - 1.0], dim=-1).view(1, -1, 1, 2)
+        grid_photo = torch.stack([pu_photo * 2.0 - 1.0, pv_photo * 2.0 - 1.0], dim=-1).view(1, -1, 1, 2)
+
+        packed_photo = torch.cat([photo_rgb, eroded_a], dim=1)
+        sampled_photo = F.grid_sample(packed_photo, grid_photo, mode="bilinear", align_corners=False, padding_mode="border")[0, :, :, 0].T
+        s_ew = F.grid_sample(smooth_edge_w, grid_3d, mode="bilinear", align_corners=False, padding_mode="border")[0, 0, :, 0]
+        sampled_zmin = F.grid_sample(z_min, grid_3d, mode="nearest", align_corners=False, padding_mode="border")[0, 0, :, 0]
+
+        s_rgb = sampled_photo[:, :3].clamp(0.0, 1.0)
+        s_era = sampled_photo[:, 3]
 
         z_diff = p_depth - sampled_zmin
         w_vis = torch.where(z_diff > 0.011, torch.zeros_like(z_diff), 1.0 - _smoothstep_tensor(0.004, 0.011, z_diff))
         w_alpha = _smoothstep_tensor(0.45, 0.95, s_era)
-        w_ang = _smoothstep_tensor(0.25, 0.62, cos_theta[front_cand])
-        in_bounds = (pu > 0.002) & (pu < 0.998) & (pv > 0.002) & (pv < 0.998)
-        w = torch.where(in_bounds, w_ang * w_alpha * s_ew * w_vis * 0.96, torch.zeros_like(w_ang))
+        w_ang = _smoothstep_tensor(cos_cut, ang_hi, cos_theta[front_cand])
+        in_bounds = (pu_photo > 0.002) & (pu_photo < 0.998) & (pv_photo > 0.002) & (pv_photo < 0.998)
+        w = torch.where(in_bounds, w_ang * w_alpha * s_ew * w_vis * max_proj_w, torch.zeros_like(w_ang))
 
         base_rgb = torch.from_numpy(base_np[..., :3]).float().cuda() / 255.0
         valid_base = base_rgb[uv_mask]
 
-        strong = w > 0.75
+        strong = w > 0.72
         if int(strong.sum().item()) > 500:
             mean_photo = s_rgb[strong].mean(dim=0)
             mean_base = valid_base[front_cand][strong].mean(dim=0).clamp(min=0.05)
@@ -1038,11 +1021,217 @@ def _enhance_front_texture_gpu(
         out_rgb_u8 = cv2.inpaint(out_rgb_u8, mask_inv, 3, cv2.INPAINT_TELEA)
         mat.baseColorTexture = Image.fromarray(np.concatenate([out_rgb_u8, base_np[..., 3:4]], axis=-1))
         print(
-            f"[pixal3d] Enhanced front 4K texture ({int((w > 0.05).sum().item())} texels) in {time.time() - t0:.2f}s",
+            f"[pixal3d] Enhanced front 4K texture (mv={is_mv}, {int((w > 0.05).sum().item())} texels) in {time.time() - t0:.2f}s",
             flush=True,
         )
     except Exception as exc:
         print(f"[pixal3d] Warning: _enhance_front_texture_gpu skipped: {exc}", flush=True)
+
+
+def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
+    """
+    Worker-side safeguard for canonical 4-view ordering (`[0° Front, 90° Left, 180° Back, 270° Right]`)
+    and turntable core-axis horizontal alignment so pre-sliced or external MV views cannot flip 90°/270°
+    or shift skulls/spines off the rotation axis due to back protrusions (hoods/backpacks).
+    """
+    if len(rgba_views) != 4:
+        return rgba_views
+
+    views = list(rgba_views)
+    try:
+        import torch.nn.functional as F
+
+        W, H = 128, 128
+        arrs = [np.array(im.convert("RGBA").resize((W, H), Image.Resampling.BILINEAR)) for im in views]
+
+        def _fmask(a: np.ndarray) -> np.ndarray:
+            return (a[..., 3] >= 128) if int((a[..., 3] < 128).sum()) > 200 else (a[..., :3].min(axis=2) < 244)
+
+        masks = [_fmask(a) for a in arrs]
+        feats = []
+        for a in arrs:
+            rgb = a[..., :3].astype(np.float32)
+            chrom = rgb / (rgb.sum(axis=2, keepdims=True) + 45.0) * 255.0
+            vgrad = np.zeros_like(rgb)
+            vgrad[1:-1] = np.abs(rgb[2:] - rgb[:-2]) * 0.6
+            feats.append(np.concatenate([rgb * 0.35, chrom * 0.55, vgrad * 0.25], axis=2))
+
+        as_is_cost, swapped_cost = 0.0, 0.0
+        for y in range(12, 116):
+            xs = [np.where(m[y])[0] for m in masks]
+            if any(len(x) < 10 or int(x[-1] - x[0] + 1) < 10 for x in xs):
+                continue
+            w0, c0 = int(xs[0][-1] - xs[0][0] + 1), 0.5 * float(xs[0][0] + xs[0][-1])
+            w2, c2 = int(xs[2][-1] - xs[2][0] + 1), 0.5 * float(xs[2][0] + xs[2][-1])
+
+            def _seg(ft: np.ndarray, x0: float, x1: float) -> np.ndarray:
+                i0 = max(0, min(W - 1, int(round(x0))))
+                i1 = max(i0 + 1, min(W, int(round(x1))))
+                return ft[y, i0:i1].mean(axis=0)
+
+            f_v = _seg(feats[0], c0 - 0.20 * w0, c0 + 0.20 * w0)
+            b_v = _seg(feats[2], c2 - 0.20 * w2, c2 + 0.20 * w2)
+            fb_diff = float(np.linalg.norm(f_v - b_v))
+            if fb_diff < 5.0:
+                continue
+
+            w1, w3 = int(xs[1][-1] - xs[1][0] + 1), int(xs[3][-1] - xs[3][0] + 1)
+            q1_l = _seg(feats[1], xs[1][0], xs[1][0] + 0.28 * w1)
+            q1_r = _seg(feats[1], xs[1][-1] - 0.28 * w1, xs[1][-1] + 1)
+            q3_l = _seg(feats[3], xs[3][0], xs[3][0] + 0.28 * w3)
+            q3_r = _seg(feats[3], xs[3][-1] - 0.28 * w3, xs[3][-1] + 1)
+
+            c_asis = (
+                np.linalg.norm(q1_l - f_v)
+                + np.linalg.norm(q1_r - b_v)
+                + np.linalg.norm(q3_r - f_v)
+                + np.linalg.norm(q3_l - b_v)
+            )
+            c_swap = (
+                np.linalg.norm(q1_r - f_v)
+                + np.linalg.norm(q1_l - b_v)
+                + np.linalg.norm(q3_l - f_v)
+                + np.linalg.norm(q3_r - b_v)
+            )
+            as_is_cost += float(c_asis) * fb_diff
+            swapped_cost += float(c_swap) * fb_diff
+
+        px_ratio = swapped_cost / max(1e-6, as_is_cost) if as_is_cost > 0 else 1.0
+        dino_delta: Optional[float] = None
+        if _SHARED_DINO is not None and torch.cuda.is_available():
+            try:
+                dev = next(_SHARED_DINO.parameters()).device
+                mean = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
+                std = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
+                batch_imgs = []
+                masks32 = []
+                for im in views:
+                    im512 = im.convert("RGBA").resize((512, 512), Image.Resampling.BILINEAR)
+                    np512 = np.array(im512, dtype=np.float32) / 255.0
+                    a512 = np512[..., 3:4]
+                    rgb_white = np512[..., :3] * a512 + (1.0 - a512)
+                    batch_imgs.append(torch.from_numpy(rgb_white).permute(2, 0, 1))
+                    m32 = np.array(im512.getchannel(3).resize((32, 32), Image.Resampling.NEAREST)) > 128
+                    masks32.append(m32)
+                inp_t = (torch.stack(batch_imgs, dim=0).to(dev) - mean) / std
+                if dev.type != "cuda":
+                    _SHARED_DINO.cuda()
+                    inp_t = inp_t.cuda()
+                with torch.inference_mode():
+                    out_d = _SHARED_DINO(pixel_values=inp_t).last_hidden_state
+                sp_tokens = F.normalize(out_d[:, -1024:, :].reshape(4, 32, 32, -1), dim=-1).cpu()
+                # Match upper/mid body rows (4..27) excluding edge rings
+                sim_asis, sim_swap, n_rows = 0.0, 0.0, 0
+                for r in range(4, 28):
+                    xs_d = [np.where(masks32[i][r])[0] for i in range(4)]
+                    if any(len(x) < 3 for x in xs_d):
+                        continue
+                    c0d = int((xs_d[0][0] + xs_d[0][-1]) // 2)
+                    c2d = int((xs_d[2][0] + xs_d[2][-1]) // 2)
+                    f_tok = sp_tokens[0, r, max(0, c0d - 1) : min(32, c0d + 2)].mean(0)
+                    b_tok = sp_tokens[2, r, max(0, c2d - 1) : min(32, c2d + 2)].mean(0)
+                    f_tok = F.normalize(f_tok, dim=0)
+                    b_tok = F.normalize(b_tok, dim=0)
+                    if float((f_tok * b_tok).sum()) > 0.85:
+                        continue
+                    q1_lt = F.normalize(sp_tokens[1, r, xs_d[1][0] : xs_d[1][0] + 2].mean(0), dim=0)
+                    q1_rt = F.normalize(sp_tokens[1, r, max(0, xs_d[1][-1] - 1) : xs_d[1][-1] + 1].mean(0), dim=0)
+                    q3_lt = F.normalize(sp_tokens[3, r, xs_d[3][0] : xs_d[3][0] + 2].mean(0), dim=0)
+                    q3_rt = F.normalize(sp_tokens[3, r, max(0, xs_d[3][-1] - 1) : xs_d[3][-1] + 1].mean(0), dim=0)
+                    sim_asis += float((q1_lt * f_tok).sum() + (q1_rt * b_tok).sum() + (q3_rt * f_tok).sum() + (q3_lt * b_tok).sum())
+                    sim_swap += float((q1_rt * f_tok).sum() + (q1_lt * b_tok).sum() + (q3_lt * f_tok).sum() + (q3_rt * b_tok).sum())
+                    n_rows += 1
+                if dev.type != "cuda":
+                    _SHARED_DINO.cpu()
+                if n_rows > 0:
+                    dino_delta = (sim_asis - sim_swap) / float(n_rows)
+            except Exception as d_exc:
+                print(f"[pixal3d] MV DINO orientation check skipped: {d_exc}", flush=True)
+
+        if dino_delta is not None:
+            should_swap = (px_ratio < 0.85 and dino_delta <= 0.02) or (px_ratio < 1.05 and dino_delta < -0.04)
+        else:
+            should_swap = px_ratio < 0.85
+
+        print(
+            f"[pixal3d] MV side-profile orientation check: px_ratio={px_ratio:.3f} dino_delta={dino_delta} swapped={should_swap}",
+            flush=True,
+        )
+        if should_swap:
+            views = [views[0], views[3], views[2], views[1]]
+    except Exception as exc:
+        print(f"[pixal3d] Warning: MV orientation check skipped: {exc}", flush=True)
+
+    # Guarded Core Turntable Axis Shift on 1024x1024 views (idempotent if already aligned)
+    try:
+        W_C = 1024
+        imgs_1k = [im.convert("RGBA").resize((W_C, W_C), Image.Resampling.LANCZOS) if im.size != (W_C, W_C) else im.convert("RGBA") for im in views]
+        def _fg_alpha(pil_im: Image.Image) -> np.ndarray:
+            arr_k = np.array(pil_im)
+            if int((arr_k[..., 3] < 240).sum()) > 1000:
+                return arr_k[..., 3] > 24
+            return arr_k[..., :3].min(axis=2) < 244
+
+        a0 = _fg_alpha(imgs_1k[0])
+        a1 = _fg_alpha(imgs_1k[1])
+        a3 = _fg_alpha(imgs_1k[3])
+        ys0 = np.where(a0)[0]
+        xs1_full = np.where(a1)[1]
+        xs3_full = np.where(a3)[1]
+        if ys0.size > 0 and xs1_full.size > 0 and xs3_full.size > 0:
+            y_top, y_bot = int(ys0.min()), int(ys0.max())
+            h = y_bot - y_top + 1
+            if h >= 128:
+                y_u0 = y_top + int(round(0.05 * h))
+                y_u1 = y_top + int(round(0.35 * h))
+                xs0_top = np.where(a0[y_u0 : y_u1 + 1])[1]
+                xs1_top = np.where(a1[y_u0 : y_u1 + 1])[1]
+                xs3_top = np.where(a3[y_u0 : y_u1 + 1])[1]
+                if xs0_top.size > 0 and xs1_top.size > 0 and xs3_top.size > 0:
+                    w0_top = int(xs0_top.max() - xs0_top.min() + 1)
+                    w1_top = int(xs1_top.max() - xs1_top.min() + 1)
+                    w3_top = int(xs3_top.max() - xs3_top.min() + 1)
+                    w1_full = int(xs1_full.max() - xs1_full.min() + 1)
+                    w3_full = int(xs3_full.max() - xs3_full.min() + 1)
+                    cx1_top = 0.5 * float(xs1_top.min() + xs1_top.max())
+                    cx3_top = 0.5 * float(xs3_top.min() + xs3_top.max())
+                    center = W_C / 2.0
+                    d1, d3 = center - cx1_top, center - cx3_top
+                    anti = 0.5 * (d1 - d3)
+                    ratio_top = w1_top / max(1.0, float(w0_top))
+                    if (
+                        d1 * d3 < 0
+                        and 0.65 <= ratio_top <= 1.45
+                        and w1_top >= 0.45 * max(1, w1_full)
+                        and w3_top >= 0.45 * max(1, w3_full)
+                        and abs(anti) >= 12.0
+                    ):
+                        MARGIN = 84
+                        s1 = max(MARGIN - int(xs1_full.min()), min(W_C - 1 - MARGIN - int(xs1_full.max()), anti))
+                        s3 = max(MARGIN - int(xs3_full.min()), min(W_C - 1 - MARGIN - int(xs3_full.max()), -anti))
+                        if s1 * anti > 0 and s3 * -anti > 0:
+                            mag = int(round(min(abs(s1), abs(s3)) * (1.0 if anti > 0 else -1.0)))
+                            if abs(mag) >= 6:
+                                def _shift_x(pil_im: Image.Image, dx: int) -> Image.Image:
+                                    arr_s = np.array(pil_im, dtype=np.uint8)
+                                    dst_s = np.zeros_like(arr_s)
+                                    src0 = max(0, -dx)
+                                    src1 = min(W_C, W_C - dx)
+                                    if src1 > src0:
+                                        dst_s[:, src0 + dx : src1 + dx] = arr_s[:, src0:src1]
+                                    return Image.fromarray(dst_s)
+
+                                imgs_1k[1] = _shift_x(imgs_1k[1], mag)
+                                imgs_1k[3] = _shift_x(imgs_1k[3], -mag)
+                                views = imgs_1k
+                                print(
+                                    f"[pixal3d] MV turntable core-axis shift: v1 {mag:+d}px, v3 {-mag:+d}px",
+                                    flush=True,
+                                )
+    except Exception as exc:
+        print(f"[pixal3d] Warning: MV turntable core-axis shift skipped: {exc}", flush=True)
+
+    return views
 
 
 def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optional[List[Any]] = None) -> Dict[str, Any]:
@@ -1116,7 +1305,7 @@ def _solid_to_glb(
     texture_size: int,
     remesh: bool = True,
     remesh_band: float = 1.2,
-    remesh_project: float = 0.8,
+    remesh_project: float = 0.55,
 ) -> Any:
     """
     Watertight solid GLB extractor combining:
@@ -1149,6 +1338,7 @@ def _solid_to_glb(
 
     cm = cumesh.CuMesh()
     cm.init(vertices, faces)
+    cm.remove_small_connected_components(1e-4)
     cm.fill_holes(max_hole_perimeter=3e-2)
     vertices, faces = cm.read()
 
@@ -1166,15 +1356,19 @@ def _solid_to_glb(
             dc_res = min(full_res, 512)
             dc_band = max(float(remesh_band), 1.2)
             rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
+            eff_proj = min(float(remesh_project), 0.60)
             solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
                 vertices,
                 faces.long(),
                 resolution=dc_res,
                 band=dc_band,
-                project_back=float(remesh_project),
+                project_back=eff_proj,
                 qef=False,
                 sign_mode="solid",
                 fill=20.0,
+                smooth_iters=2,
+                smooth_lambda=0.45,
+                smooth_mu=-0.47,
                 drop_small_components=0.01,
                 drop_inverted_components=True,
                 drop_enclosed_components=True,
@@ -1185,7 +1379,7 @@ def _solid_to_glb(
                 cm.init(solid_v.cuda().float().contiguous(), solid_f.cuda().int().contiguous())
                 solid_ok = True
                 print(
-                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={remesh_project}): "
+                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={eff_proj:.2f}, smooth=2): "
                     f"{solid_v.shape[0]} verts, {solid_f.shape[0]} faces in {time.time() - t_rem:.2f}s",
                     flush=True,
                 )
@@ -1210,7 +1404,7 @@ def _solid_to_glb(
         cm.simplify(decimation_target, verbose=False)
         cm.remove_duplicate_faces()
         cm.repair_non_manifold_edges()
-        cm.remove_small_connected_components(1e-4)
+        cm.remove_small_connected_components(1e-3)
         cm.fill_holes(max_hole_perimeter=3e-2)
         cm.unify_face_orientations()
     else:
@@ -1358,6 +1552,7 @@ def export_glb_file(
     active_pipe: Any = None,
     front_hi_rgba: Optional[Image.Image] = None,
     front_camera_params: Optional[Dict[str, float]] = None,
+    is_mv: bool = False,
 ) -> int:
     gc.collect()
     if torch.cuda.is_available():
@@ -1424,7 +1619,7 @@ def export_glb_file(
     glb.apply_transform(PIXAL3D_GLB_ROT)
     _ensure_opaque_pbr_alpha(glb)
     if front_hi_rgba is not None and front_camera_params is not None:
-        _enhance_front_texture_gpu(glb, front_hi_rgba, front_camera_params)
+        _enhance_front_texture_gpu(glb, front_hi_rgba, front_camera_params, is_mv=is_mv)
         _ensure_opaque_pbr_alpha(glb)
     glb.export(out_path, extension_webp=True)
     return os.path.getsize(out_path)
@@ -1474,6 +1669,7 @@ def encode_glb_inline(
     active_pipe: Any = None,
     front_hi_rgba: Optional[Image.Image] = None,
     front_camera_params: Optional[Dict[str, float]] = None,
+    is_mv: bool = False,
 ) -> Tuple[str, int, int, int, int]:
     attempts = [
         (decimation_target, texture_size),
@@ -1500,6 +1696,7 @@ def encode_glb_inline(
             active_pipe=active_pipe,
             front_hi_rgba=front_hi_rgba,
             front_camera_params=front_camera_params,
+            is_mv=is_mv,
         )
         with open(glb_path, "rb") as f:
             gz_bytes = gzip.compress(f.read(), compresslevel=6)
@@ -1550,7 +1747,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
     remesh_band = float(inp.get("remesh_band", 1.2))
-    remesh_project = float(inp.get("remesh_project", 0.8))
+    remesh_project = float(inp.get("remesh_project", 0.55))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
@@ -1578,6 +1775,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
         if is_mv:
             rgba_views = [load_input_image(v) for v in views_input[:4]]
+            pipeline = get_mv_pipeline()
+            if not inp.get("transforms"):
+                rgba_views = _canonicalize_mv_views(rgba_views)
             if bool(inp.get("enhance_front_texture_mv", False)):
                 front_hi_rgba = rgba_views[0]
                 front_camera_params = {
@@ -1586,7 +1786,6 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     "mesh_scale": 1.0,
                 }
             mv_bundle = _build_mv_bundle(rgba_views, inp.get("transforms"))
-            pipeline = get_mv_pipeline()
             try:
                 with torch.inference_mode():
                     mesh_list, (_, _, grid_res) = pipeline.run_mv(
@@ -1688,6 +1887,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 active_pipe=pipeline,
                 front_hi_rgba=front_hi_rgba,
                 front_camera_params=front_camera_params,
+                is_mv=is_mv,
             )
             t_up = time.time()
             try:
@@ -1723,6 +1923,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             active_pipe=pipeline,
             front_hi_rgba=front_hi_rgba,
             front_camera_params=front_camera_params,
+            is_mv=is_mv,
         )
         return {
             "glb_gz_base64": glb_gz_b64,
