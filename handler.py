@@ -891,7 +891,7 @@ def _install_solid_remesh_patch() -> None:
             zz_flat = zz.reshape(-1)
             slice_pts = R * R
 
-            shell_np = np.zeros((R, R, R), dtype=bool)
+            shell_u8 = torch.zeros((R, R, R), dtype=torch.uint8, device=device)
             x_chunk = 16
             for x0 in range(0, R, x_chunk):
                 x1 = min(R, x0 + x_chunk)
@@ -901,21 +901,49 @@ def _install_solid_remesh_patch() -> None:
                 zs = zz_flat.repeat(nx)
                 pts = torch.stack([xs, ys, zs], dim=-1) + grid_origin
                 d = bvh.unsigned_distance(pts)[0]
-                shell_np[x0:x1] = (d <= r_close).reshape(nx, R, R).cpu().numpy()
+                shell_u8[x0:x1] = (d <= r_close).reshape(nx, R, R).to(torch.uint8)
+
+            def _enclose6_gpu(m: torch.Tensor) -> torch.Tensor:
+                h = torch.cummax(m, dim=0).values
+                h = h + torch.cummax(m.flip(0), dim=0).values.flip(0)
+                h = h + torch.cummax(m, dim=1).values
+                h = h + torch.cummax(m.flip(1), dim=1).values.flip(1)
+                h = h + torch.cummax(m, dim=2).values
+                h = h + torch.cummax(m.flip(2), dim=2).values.flip(2)
+                return (h == 6).to(torch.uint8)
+
+            def _morph_close_gpu(m: torch.Tensor, radius: int = 5) -> torch.Tensor:
+                x = m.float().unsqueeze(0).unsqueeze(0)
+                for _ in range(radius):
+                    x = F.max_pool3d(x, kernel_size=3, stride=1, padding=1)
+                for _ in range(radius):
+                    x = -F.max_pool3d(-x, kernel_size=3, stride=1, padding=1)
+                return (x[0, 0] > 0.5).to(torch.uint8)
+
+            # 1. 6-ray enclosure fills the core interior even if the raw shell has wide gaps/open base
+            solid_u8 = torch.maximum(shell_u8, _enclose6_gpu(shell_u8))
+            del shell_u8
+            # 2. GPU 3D morphological closing (r=5 vox) seals residual surface slits without bloating outer silhouette
+            solid_u8 = _morph_close_gpu(solid_u8, radius=5)
+            # 3. Second 6-ray pass closes any remaining pockets behind sealed slits
+            solid_u8 = torch.maximum(solid_u8, _enclose6_gpu(solid_u8))
 
             # Guarantee exterior air connects cleanly around all 6 boundary faces
-            shell_np[:2, :, :] = False
-            shell_np[-2:, :, :] = False
-            shell_np[:, :2, :] = False
-            shell_np[:, -2:, :] = False
-            shell_np[:, :, :2] = False
-            shell_np[:, :, -2:] = False
+            solid_u8[:2, :, :] = 0
+            solid_u8[-2:, :, :] = 0
+            solid_u8[:, :2, :] = 0
+            solid_u8[:, -2:, :] = 0
+            solid_u8[:, :, :2] = 0
+            solid_u8[:, :, -2:] = 0
 
-            # 6-connected exterior flood-fill: everything unreachable from outside becomes solid interior
-            air_labels, _ = ndimage.label(~shell_np)
+            solid_np = solid_u8.cpu().numpy().astype(bool)
+            del solid_u8
+
+            # 4. 6-connected exterior flood-fill: everything unreachable from outside becomes 100% solid interior
+            air_labels, _ = ndimage.label(~solid_np)
             ext_label = int(air_labels[0, 0, 0])
             filled_np = air_labels != ext_label
-            del air_labels, shell_np
+            del air_labels, solid_np
 
             total_solid = int(filled_np.sum())
             if total_solid < 100:
