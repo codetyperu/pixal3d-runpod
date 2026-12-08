@@ -1347,9 +1347,17 @@ def _enhance_front_texture_gpu(
         )
 
         ctx = dr.RasterizeCudaContext()
-        rast_cam, _ = dr.rasterize(ctx, cam_clip, faces, [proj_res, proj_res])
-        cam_hit = rast_cam[0, ..., 3] > 0
-        zbuf = dr.interpolate(depth.unsqueeze(0).unsqueeze(-1).contiguous(), rast_cam, faces)[0][0, ..., 0]
+        depth_attr = depth.unsqueeze(0).unsqueeze(-1).contiguous()
+        cam_hit = torch.zeros((proj_res, proj_res), device=faces.device, dtype=torch.bool)
+        zbuf = torch.full((proj_res, proj_res), 1e9, device=faces.device, dtype=torch.float32)
+        for i in range(0, faces.shape[0], 100000):
+            f_chunk = faces[i : i + 100000].contiguous()
+            rc_cam, _ = dr.rasterize(ctx, cam_clip, f_chunk, [proj_res, proj_res])
+            hc_cam = rc_cam[0, ..., 3] > 0
+            zc_cam = dr.interpolate(depth_attr, rc_cam, f_chunk)[0][0, ..., 0]
+            zbuf = torch.where(hc_cam & (zc_cam < zbuf), zc_cam, zbuf)
+            cam_hit |= hc_cam
+        zbuf = torch.where(cam_hit, zbuf, torch.zeros_like(zbuf))
 
         z_min_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, 1e9)).unsqueeze(0).unsqueeze(0)
         z_max_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, -1e9)).unsqueeze(0).unsqueeze(0)
@@ -1916,18 +1924,41 @@ def _seal_residual_interior_backplate_gpu(
     x_clip = (u_cam * 2.0 - 1.0) * depth
     y_clip = (v_cam * 2.0 - 1.0) * depth
 
+    if not bool(torch.isfinite(vertices).all().item()):
+        return vertices, faces, 0
+
     cam_clip_front = torch.stack([x_clip, y_clip, z_ndc * depth, depth], dim=-1).unsqueeze(0).contiguous()
     cam_clip_back = torch.stack([x_clip, y_clip, -z_ndc * depth, depth], dim=-1).unsqueeze(0).contiguous()
-    faces_i32 = faces.int()
+    faces_i32 = faces.int().contiguous()
+    n_verts = int(vertices.shape[0])
+    n_faces = int(faces_i32.shape[0])
+    if n_faces == 0 or int(faces_i32.min().item()) < 0 or int(faces_i32.max().item()) >= n_verts:
+        return vertices, faces, 0
     mz_attr = mz.unsqueeze(0).unsqueeze(-1).contiguous()
 
-    ctx = dr.RasterizeCudaContext()
-    rast_front, _ = dr.rasterize(ctx, cam_clip_front, faces_i32, [R, R])
-    cam_hit_t = rast_front[0, ..., 3] > 0
-    mz_front_t = dr.interpolate(mz_attr, rast_front, faces_i32)[0][0, ..., 0]
+    # Chunk dr.rasterize to <= 100k faces per call: raw 1536_cascade meshes have 3M-12M+ faces,
+    # which overflows nvdiffrast's single-call coarse/fine raster buffers (CUDA error 700).
+    chunk_faces = 100_000
+    cam_hit_t = torch.zeros((R, R), device=vertices.device, dtype=torch.bool)
+    mz_front_t = torch.full((R, R), -1e9, device=vertices.device, dtype=torch.float32)
+    mz_back_t = torch.full((R, R), 1e9, device=vertices.device, dtype=torch.float32)
 
-    rast_back, _ = dr.rasterize(ctx, cam_clip_back, faces_i32, [R, R])
-    mz_back_t = dr.interpolate(mz_attr, rast_back, faces_i32)[0][0, ..., 0]
+    ctx = dr.RasterizeCudaContext()
+    for i in range(0, n_faces, chunk_faces):
+        f_chunk = faces_i32[i : i + chunk_faces].contiguous()
+        rf, _ = dr.rasterize(ctx, cam_clip_front, f_chunk, [R, R])
+        hf = rf[0, ..., 3] > 0
+        mf = dr.interpolate(mz_attr, rf, f_chunk)[0][0, ..., 0]
+        mz_front_t = torch.where(hf & (mf > mz_front_t), mf, mz_front_t)
+        cam_hit_t |= hf
+
+        rb, _ = dr.rasterize(ctx, cam_clip_back, f_chunk, [R, R])
+        hb = rb[0, ..., 3] > 0
+        mb = dr.interpolate(mz_attr, rb, f_chunk)[0][0, ..., 0]
+        mz_back_t = torch.where(hb & (mb < mz_back_t), mb, mz_back_t)
+
+    mz_front_t = torch.where(cam_hit_t, mz_front_t, torch.zeros_like(mz_front_t))
+    mz_back_t = torch.where(cam_hit_t, mz_back_t, torch.zeros_like(mz_back_t))
 
     cam_hit = cam_hit_t.detach().cpu().numpy()
     raw_holes = interior_512 & (~cam_hit)
@@ -2623,8 +2654,11 @@ def export_glb_file(
             _offload_cond_extractors(active_pipe)
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
+            try:
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
         try:
             try:
                 glb = _run_to_glb(decimation_target, texture_size)
@@ -2916,8 +2950,11 @@ def _warmup_on_boot() -> None:
             pass
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
+            try:
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
         if pipe is not None:
             _restore_pipeline_to_gpu(pipe)
 
@@ -3198,8 +3235,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             pass
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
+            try:
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
         try:
             if pipeline is not None:
                 _restore_pipeline_to_gpu(pipeline)
