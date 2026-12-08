@@ -1078,8 +1078,11 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
     vert_tet = torch.full((tet_pts.shape[0],), -1, dtype=torch.long, device=device)
     vert_tet[tets.reshape(-1)] = torch.arange(tets.shape[0], device=device).repeat_interleave(4)
     used = torch.nonzero(vert_tet >= 0).squeeze(1)  # qhull leaves out near-duplicate points
-    # nearest triangulated vertex, as the closest of zero-area triangles
-    start = tet_pts[used].float()[:, None].expand(-1, 3, -1)
+    # non-degenerate micro-triangles so _build_udf_tree uses GPU CuBVH instead of CPU cKDTree
+    start = tet_pts[used].float()[:, None].repeat(1, 3, 1)
+    if start.shape[0] > 0:
+        start[:, 1, 0] += 1e-6
+        start[:, 2, 1] += 1e-6
     tree = _build_udf_tree(start)
     gen = torch.Generator(device=device).manual_seed(0)
 
@@ -1090,8 +1093,8 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
             cur = vert_tet[used[_udf_exact(q.float(), start, k=1, tree=tree)[2]]]
             found = torch.full((q.shape[0],), -1, dtype=torch.long, device=device)
             todo = torch.arange(q.shape[0], device=device)
-            for _ in range(max_steps):
-                if todo.numel() == 0:
+            for step_i in range(max_steps):
+                if (step_i & 15) == 0 and todo.numel() == 0:
                     break
                 t = cur[todo]
                 outside = (n[t] * q[todo][:, None, :]).sum(-1) < d[t]
