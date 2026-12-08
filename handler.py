@@ -638,6 +638,63 @@ def _clean_occupancy_grid_3d(
     return out, int(out.sum()) - before
 
 
+def _sanitize_cutout_rgba(raw_img: Image.Image) -> Image.Image:
+    """
+    Removes detached minor cutout islands (< 1.5% of the largest solid component at alpha >= 96),
+    trims drifting halo wisps outside max(5, 0.0075 * max(H, W)) px, and de-halos semi-transparent
+    rim RGB toward the nearest solid interior color so premultiplication never creates dark charcoal clouds.
+    """
+    from scipy import ndimage
+
+    rgba = np.array(raw_img.convert("RGBA"), dtype=np.uint8)
+    rgb = rgba[..., :3].copy()
+    alpha = rgba[..., 3].copy()
+    h, w = alpha.shape
+    if h < 16 or w < 16 or int((alpha < 250).sum()) == 0:
+        return raw_img
+
+    core = alpha >= 96
+    lbl, n_cc = ndimage.label(core, structure=np.ones((3, 3), dtype=bool))
+    if n_cc == 0:
+        return raw_img
+
+    cnt = np.bincount(lbl.ravel())
+    cnt[0] = 0
+    max_c = int(cnt.max())
+    if max_c <= 0:
+        return raw_img
+
+    min_keep = max(1, int(round(0.015 * float(max_c))))
+    keep_lut = cnt >= min_keep
+    keep_lut[0] = False
+    kept_core = keep_lut[lbl]
+    dropped_core = core & (~kept_core)
+
+    d_keep = ndimage.distance_transform_edt(~kept_core).astype(np.float32)
+    if dropped_core.any():
+        d_drop = ndimage.distance_transform_edt(~dropped_core).astype(np.float32)
+    else:
+        d_drop = np.full_like(d_keep, 1e9)
+
+    max_halo = max(5.0, 0.0075 * float(max(h, w)))
+    killed = (alpha > 0) & ((d_drop < d_keep) | (d_keep > max_halo))
+    if killed.any():
+        alpha[killed] = 0
+
+    rim = (alpha > 0) & (alpha < 160)
+    solid = alpha >= 180
+    if rim.any() and solid.any():
+        _, nearest_idx = ndimage.distance_transform_edt(~solid, return_distances=True, return_indices=True)
+        nearest_rgb = rgb[nearest_idx[0], nearest_idx[1]].astype(np.float32)
+        rim_rgb = rgb[rim].astype(np.float32)
+        w_dehalo = ((160.0 - alpha[rim].astype(np.float32)) / 160.0)[:, None] * 0.85
+        dehaloed = rim_rgb * (1.0 - w_dehalo) + nearest_rgb[rim] * w_dehalo
+        rgb[rim] = np.clip(np.rint(dehaloed), 0, 255).astype(np.uint8)
+
+    out_rgba = np.dstack([rgb, alpha])
+    return Image.fromarray(out_rgba, mode="RGBA")
+
+
 def _build_strict_interior_silhouette_mask(
     alpha_u8: np.ndarray,
     alpha_thresh: int = 210,
@@ -1296,11 +1353,14 @@ def _enhance_front_texture_gpu(
 
         z_min_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, 1e9)).unsqueeze(0).unsqueeze(0)
         z_max_src = torch.where(cam_hit, zbuf, torch.full_like(zbuf, -1e9)).unsqueeze(0).unsqueeze(0)
-        z_min = -F.max_pool2d(-z_min_src, kernel_size=7, stride=1, padding=3)
-        z_max = F.max_pool2d(z_max_src, kernel_size=7, stride=1, padding=3)
+        k_jump = 7 if is_mv else 5
+        p_jump = k_jump // 2
+        z_min = -F.max_pool2d(-z_min_src, kernel_size=k_jump, stride=1, padding=p_jump)
+        z_max = F.max_pool2d(z_max_src, kernel_size=k_jump, stride=1, padding=p_jump)
         jump = torch.where(z_max > -1e8, (z_max - z_min).clamp(min=0.0), torch.zeros_like(z_min))
-        smooth_edge_w = 1.0 - _smoothstep_tensor(0.012, 0.032, jump)
-        for _ in range(5):
+        j_lo, j_hi = (0.012, 0.032) if is_mv else (0.035, 0.075)
+        smooth_edge_w = 1.0 - _smoothstep_tensor(j_lo, j_hi, jump)
+        for _ in range(5 if is_mv else 2):
             smooth_edge_w = F.avg_pool2d(smooth_edge_w, kernel_size=3, stride=1, padding=1)
 
         base_np = np.array(base_pil.convert("RGBA"), dtype=np.uint8)
@@ -1378,6 +1438,8 @@ def _enhance_front_texture_gpu(
         s_era = sampled_photo[:, 3]
 
         z_diff = p_depth - sampled_zmin
+        if not is_mv:
+            s_ew = torch.where(z_diff <= 0.003, torch.maximum(s_ew, torch.full_like(s_ew, 0.85)), s_ew)
         w_vis = torch.where(z_diff > 0.011, torch.zeros_like(z_diff), 1.0 - _smoothstep_tensor(0.004, 0.011, z_diff))
         w_alpha = _smoothstep_tensor(0.45, 0.95, s_era)
         w_ang = _smoothstep_tensor(cos_cut, ang_hi, cos_theta[front_cand])
@@ -1398,7 +1460,13 @@ def _enhance_front_texture_gpu(
         cand_base = valid_base[front_cand]
         luma_photo = 0.299 * s_rgb[:, 0] + 0.587 * s_rgb[:, 1] + 0.114 * s_rgb[:, 2]
         luma_base = 0.299 * cand_base[:, 0] + 0.587 * cand_base[:, 1] + 0.114 * cand_base[:, 2]
-        w = w * (1.0 - _smoothstep_tensor(0.18, 0.34, (luma_photo - luma_base).abs()))
+        if is_mv:
+            w = w * (1.0 - _smoothstep_tensor(0.18, 0.34, (luma_photo - luma_base).abs()))
+        else:
+            rim_bleed = _smoothstep_tensor(0.25, 0.45, luma_photo - luma_base) * (
+                1.0 - _smoothstep_tensor(0.75, 0.96, s_era)
+            )
+            w = w * (1.0 - rim_bleed)
         valid_base[front_cand] = cand_base * (1.0 - w.unsqueeze(-1)) + s_rgb * w.unsqueeze(-1)
         base_rgb[uv_mask] = valid_base
 
@@ -1871,7 +1939,7 @@ def _seal_residual_interior_backplate_gpu(
         return vertices, faces, 0
     cnt_h = np.bincount(lbl_h.ravel())
     cnt_h[0] = 0
-    keep_h = cnt_h >= 8
+    keep_h = cnt_h >= 2
     keep_h[0] = False
     if not keep_h.any():
         return vertices, faces, 0
@@ -1881,6 +1949,16 @@ def _seal_residual_interior_backplate_gpu(
     patch_mask = ndimage.binary_dilation(hole_mask, structure=np.ones((5, 5), dtype=bool)) & (edt_512 >= 4.0)
     if not patch_mask.any():
         return vertices, faces, 0
+
+    hole_edt = ndimage.distance_transform_edt(hole_mask).astype(np.float32)
+    kept_cids = np.flatnonzero(keep_h)
+    max_w_vals = np.atleast_1d(ndimage.maximum(hole_edt, labels=lbl_h, index=kept_cids))
+    narrow_cids = kept_cids[(max_w_vals <= 5.0) | (cnt_h[kept_cids] <= 180)]
+    if narrow_cids.size > 0:
+        narrow_hole_mask = np.isin(lbl_h, narrow_cids)
+        narrow_patch = ndimage.binary_dilation(narrow_hole_mask, structure=np.ones((5, 5), dtype=bool)) & patch_mask
+    else:
+        narrow_patch = np.zeros_like(patch_mask)
 
     hit_ys, hit_xs = np.nonzero(cam_hit)
     if hit_xs.size == 0:
@@ -1900,6 +1978,13 @@ def _seal_residual_interior_backplate_gpu(
     if n_c == 0:
         return vertices, faces, 0
 
+    narrow_corners = np.zeros((R + 1, R + 1), dtype=bool)
+    narrow_corners[:-1, :-1] |= narrow_patch
+    narrow_corners[:-1, 1:] |= narrow_patch
+    narrow_corners[1:, :-1] |= narrow_patch
+    narrow_corners[1:, 1:] |= narrow_patch
+    is_narrow_c = narrow_corners[cy, cx]
+
     hit_pts = np.stack([hit_xs.astype(np.float32) + 0.5, hit_ys.astype(np.float32) + 0.5], axis=-1)
     hit_mz_back = mz_back_buf[hit_ys, hit_xs].astype(np.float32)
     corner_pts = np.stack([cx.astype(np.float32), cy.astype(np.float32)], axis=-1)
@@ -1909,7 +1994,6 @@ def _seal_residual_interior_backplate_gpu(
     dists, idxs = tree.query(corner_pts, k=k_nn)
     if k_nn == 1:
         mz_back_c = hit_mz_back[idxs]
-        nearest_hit = idxs
     else:
         nb_mz = hit_mz_back[idxs]  # [n_c, k_nn]
         nb_w = 1.0 / np.maximum(dists.astype(np.float32), 1.0)
@@ -1920,19 +2004,41 @@ def _seal_residual_interior_backplate_gpu(
         sel_w = nb_w[rows_idx, order_k]
         sel_w /= np.maximum(sel_w.sum(axis=1, keepdims=True), 1e-8)
         mz_back_c = (sel_mz * sel_w).sum(axis=1)
-        nearest_hit = idxs[:, 0]
 
-    mz_front_masked = np.where(cam_hit, mz_front_buf, np.float32(1e9))
-    mz_front_min5 = ndimage.minimum_filter(mz_front_masked, size=5)
-    hit_mz_front_min = mz_front_min5[hit_ys, hit_xs].astype(np.float32)
-    mz_front_local_min = hit_mz_front_min[nearest_hit]
+    cam_hit_clean = ndimage.binary_erosion(cam_hit, structure=np.ones((3, 3), dtype=bool))
+    if int(cam_hit_clean.sum()) < 64:
+        cam_hit_clean = cam_hit
+    clean_ys, clean_xs = np.nonzero(cam_hit_clean)
+    clean_pts = np.stack([clean_xs.astype(np.float32) + 0.5, clean_ys.astype(np.float32) + 0.5], axis=-1)
+    clean_mz_front = mz_front_buf[clean_ys, clean_xs].astype(np.float32)
 
-    z_back = np.clip(mz_back_c, -0.46, 0.44)
-    z_front = np.clip(z_back + 0.006, -0.46, 0.45)
-    z_front = np.minimum(z_front, mz_front_local_min - 0.0035)
-    z_back = np.minimum(z_back, z_front - 0.0030)
-    z_back = np.clip(z_back, -0.47, 0.45)
-    z_front = np.clip(z_front, z_back + 0.001, 0.46)
+    tree_f = spatial.cKDTree(clean_pts)
+    k_f = min(32, clean_pts.shape[0])
+    dists_f, idxs_f = tree_f.query(corner_pts, k=k_f)
+    if k_f == 1:
+        mz_f_narrow = clean_mz_front[idxs_f]
+        mz_f_wide = mz_f_narrow
+    else:
+        nb_mz_f = clean_mz_front[idxs_f]  # [n_c, k_f]
+        nb_wf = 1.0 / np.maximum(dists_f.astype(np.float32), 1.0)
+        ord_f = np.argsort(nb_mz_f, axis=1)
+        rows_f = np.arange(n_c, dtype=np.int64)[:, None]
+        s_mzf = nb_mz_f[rows_f, ord_f]
+        s_wf = nb_wf[rows_f, ord_f]
+
+        s_n0 = min(k_f - 1, int(0.15 * k_f))
+        s_n1 = max(s_n0 + 1, int(0.55 * k_f))
+        w_n = s_wf[:, s_n0:s_n1]
+        mz_f_narrow = (s_mzf[:, s_n0:s_n1] * w_n).sum(axis=1) / np.maximum(w_n.sum(axis=1), 1e-8)
+
+        s_w0 = min(k_f - 1, int(0.10 * k_f))
+        s_w1 = max(s_w0 + 1, int(0.42 * k_f))
+        w_w = s_wf[:, s_w0:s_w1]
+        mz_f_wide = (s_mzf[:, s_w0:s_w1] * w_w).sum(axis=1) / np.maximum(w_w.sum(axis=1), 1e-8)
+
+    z_front_target = np.where(is_narrow_c, mz_f_narrow - 0.0004, mz_f_wide - 0.0015)
+    z_back = np.clip(np.minimum(mz_back_c, z_front_target - 0.0040), -0.47, 0.45)
+    z_front = np.clip(z_front_target, z_back + 0.0025, 0.46)
 
     u_c = cx.astype(np.float32) / float(R)
     v_c = cy.astype(np.float32) / float(R)
@@ -2366,27 +2472,51 @@ def _solid_to_glb(
         mode="trilinear",
     ).reshape(-1, attr_volume.shape[1])
 
-    # 3D nearest-occupied-voxel fallback for any texel whose trilinear alpha < 0.75 (zero 2D UV cross-chart bleed)
+    # 3D nearest-occupied-voxel fallback for unsampled/closed-pinhole or void-black texels (zero 2D UV bleed)
     try:
-        alpha_vals = sampled[:, attr_layout["alpha"]].reshape(-1)
-        miss = alpha_vals < 0.75
-        n_miss = int(miss.sum().item())
-        if n_miss > 0 and coords.shape[0] > 0:
-            vox_world = ((coords.float() + 0.5) * voxel_size + aabb_t[0]).detach().cpu().numpy()
-            miss_pts = valid_pos[miss].detach().cpu().numpy()
-            tree3d = scipy.spatial.cKDTree(vox_world)
-            k_nn = min(4, vox_world.shape[0])
-            d_nn, idx_nn = tree3d.query(miss_pts, k=k_nn, workers=-1)
-            if k_nn == 1:
-                fill_attrs = attr_volume[torch.from_numpy(idx_nn).to(attr_volume.device, dtype=torch.long)]
+        bc_slice = attr_layout["base_color"]
+        if "alpha" in attr_layout:
+            alpha_vals = sampled[:, attr_layout["alpha"]].reshape(-1)
+        else:
+            alpha_vals = torch.ones(sampled.shape[0], device=sampled.device, dtype=sampled.dtype)
+
+        if coords.shape[0] > 0:
+            vox_rgb = attr_volume[:, bc_slice]
+            vox_max = vox_rgb.max(dim=-1).values
+            non_void_ratio = float((vox_max >= 0.035).float().mean().item())
+            if non_void_ratio >= 0.85:
+                donor_mask = vox_max >= 0.035
+                sampled_max = sampled[:, bc_slice].max(dim=-1).values
+                miss = (alpha_vals < 0.85) | (sampled_max < 0.035)
             else:
-                w = 1.0 / np.maximum(d_nn.astype(np.float32), 1e-5)
-                w /= w.sum(axis=-1, keepdims=True)
-                w_t = torch.from_numpy(w).to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
-                nb_attrs = attr_volume[torch.from_numpy(idx_nn).to(attr_volume.device, dtype=torch.long)].to(sampled.dtype)
-                fill_attrs = (nb_attrs * w_t).sum(dim=1)
-            sampled[miss] = fill_attrs.to(sampled.dtype)
-            print(f"[pixal3d] 3D-nearest voxel filled {n_miss} sparse/lid texels (zero UV bleed)", flush=True)
+                donor_mask = torch.ones(coords.shape[0], device=coords.device, dtype=torch.bool)
+                miss = alpha_vals < 0.85
+
+            n_miss = int(miss.sum().item())
+            if n_miss > 0 and bool(donor_mask.any()):
+                donor_mask_np = donor_mask.detach().cpu().numpy()
+                vox_world = ((coords.float() + 0.5) * voxel_size + aabb_t[0]).detach().cpu().numpy()
+                donor_pts = vox_world[donor_mask_np]
+                donor_indices = np.flatnonzero(donor_mask_np)
+                miss_pts = valid_pos[miss].detach().cpu().numpy()
+                tree3d = scipy.spatial.cKDTree(donor_pts)
+                k_nn = min(8, donor_pts.shape[0])
+                d_nn, idx_nn = tree3d.query(miss_pts, k=k_nn, workers=-1)
+                if k_nn == 1:
+                    mapped_idx = torch.from_numpy(donor_indices[idx_nn]).to(attr_volume.device, dtype=torch.long)
+                    fill_attrs = attr_volume[mapped_idx]
+                else:
+                    w = 1.0 / np.maximum(d_nn.astype(np.float32), 1e-5)
+                    w /= w.sum(axis=-1, keepdims=True)
+                    w_t = torch.from_numpy(w).to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
+                    mapped_idx = torch.from_numpy(donor_indices[idx_nn]).to(attr_volume.device, dtype=torch.long)
+                    nb_attrs = attr_volume[mapped_idx].to(sampled.dtype)
+                    fill_attrs = (nb_attrs * w_t).sum(dim=1)
+                sampled[miss] = fill_attrs.to(sampled.dtype)
+                print(
+                    f"[pixal3d] 3D-nearest voxel filled {n_miss} sparse/void-black texels (non_void={non_void_ratio:.3f})",
+                    flush=True,
+                )
     except Exception as nn_exc:
         print(f"[pixal3d] Notice: 3D-nearest texel fallback skipped: {nn_exc}", flush=True)
 
@@ -2916,6 +3046,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             if not _has_alpha_cutout(raw_img):
                 rembg = getattr(pipeline, "rembg_model", None) or _LAZY_REMBG_INSTANCE
                 raw_img = rembg(raw_img)
+            raw_img = _sanitize_cutout_rgba(raw_img)
             img_prep = pipeline.preprocess_image(raw_img)
             camera_params = _estimate_camera_params(img_prep, manual_fov=manual_fov)
             aligned_512 = _prepare_aligned_hi_rgba(raw_img, target_res=512)
