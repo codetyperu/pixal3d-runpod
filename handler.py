@@ -80,6 +80,7 @@ MOGE2_MODEL_ID = os.environ.get("MOGE2_MODEL_ID", "Ruicheng/moge-2-vitl")
 VALID_PIPELINE_TYPES = {"1024_cascade", "1536_cascade"}
 MAX_INLINE_GZIP_BYTES = int(os.environ.get("MAX_INLINE_GZIP_BYTES", str(6_500_000)))
 WARM_READ_WORKERS = max(1, min(24, int(os.environ.get("WARM_READ_WORKERS", "12"))))
+PRELOAD_PIPELINE_MODE = os.environ.get("PRELOAD_PIPELINE_MODE", "single").strip().lower()
 
 # Canonical 4-view camera rig from Pixal3D training (azim 0=front, 90=right, 180=back, 270=left)
 CANONICAL_CAMERA_ANGLE_X = 0.3490658503988659
@@ -122,7 +123,7 @@ def _find_runpod_cached_snapshot(repo_id: str) -> Optional[str]:
     return None
 
 
-def _warm_dir_to_ram(dirs: List[str], skip_mv: bool = True) -> Dict[str, Any]:
+def _warm_dir_to_ram(dirs: List[str], skip_mv: bool = True, only_mv: bool = False) -> Dict[str, Any]:
     t0 = time.time()
     seen = set()
     files: List[Tuple[str, int]] = []
@@ -134,6 +135,8 @@ def _warm_dir_to_ram(dirs: List[str], skip_mv: bool = True) -> Dict[str, Any]:
                 if not fname.endswith((".safetensors", ".bin", ".pt", ".pth", ".json")):
                     continue
                 if skip_mv and "_mv." in fname:
+                    continue
+                if only_mv and "flow_" in fname and "_mv." not in fname:
                     continue
                 fpath = os.path.realpath(os.path.join(dirpath, fname))
                 if fpath in seen or not os.path.isfile(fpath):
@@ -1052,7 +1055,7 @@ def get_single_pipeline() -> Pixal3DImageTo3DPipeline:
 
 
 def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
-    global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE
+    global _SINGLE_PIPE, _MV_PIPE, _ACTIVE_GPU_MODE, _BOOT_METRICS
     low_vram = _use_low_vram()
     _install_sparse_proj_patch()
     _install_sparse_structure_cleanup_patch()
@@ -1066,9 +1069,15 @@ def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
         torch.cuda.ipc_collect()
 
     if _MV_PIPE is None:
+        t0 = time.time()
         _install_noop_rembg_patch()
         model_dir = _resolve_model_dir()
-        t0 = time.time()
+        warm_dirs = [model_dir]
+        if os.path.isdir(DINOV3_LOCAL_DIR):
+            warm_dirs.append(DINOV3_LOCAL_DIR)
+        warm_stats = _warm_dir_to_ram(warm_dirs, skip_mv=False, only_mv=True)
+
+        t_load = time.time()
         pipe = Pixal3DMVImageTo3DPipeline.from_pretrained(model_dir, "pipeline_mv.json")
         _wrap_decoder_upsample_cleanup(pipe)
         _attach_cond_extractors(pipe, is_mv=True, use_low_vram=low_vram)
@@ -1078,6 +1087,16 @@ def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
         else:
             pipe.cuda()
         _MV_PIPE = pipe
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
+        if not _BOOT_METRICS:
+            _BOOT_METRICS = {
+                "pipeline_mode": "mv",
+                "warm_read": warm_stats,
+                "from_pretrained_sec": round(time.time() - t_load, 2),
+                "pipeline_boot_sec": round(time.time() - t0, 2),
+                "low_vram": low_vram,
+                "vram_gb": round(vram_gb, 1),
+            }
         print(f"[pixal3d] Multi-view pipeline ready in {time.time() - t0:.1f}s (low_vram={low_vram})", flush=True)
     elif not low_vram and _ACTIVE_GPU_MODE != "mv":
         _MV_PIPE.cuda()
@@ -1599,7 +1618,135 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
     except Exception as exc:
         print(f"[pixal3d] Warning: MV turntable core-axis shift skipped: {exc}", flush=True)
 
+    views = _align_side_profiles_projective_consistency(views)
     return views
+
+
+def _align_side_profiles_projective_consistency(views: List[Image.Image]) -> List[Image.Image]:
+    """
+    Enforces orthographic/weak-perspective projective epipolar consistency between 90 deg (v1) and 270 deg (v3):
+    for any true rigid 3D cross-section, c_90(y) + c_270(y) == W - 1. When 2D turnaround shifts heads/bodies
+    oppositely between 90 and 270 deg, minimally shifts v1 & v3 row-wise with architectural & Lipschitz guards.
+    """
+    if len(views) != 4:
+        return views
+    if views[1].size != views[3].size:
+        return views
+    W, H = views[1].size
+    if W != H or W < 256:
+        return views
+
+    try:
+        from scipy import ndimage
+
+        def _fg_mask(im: Image.Image) -> np.ndarray:
+            arr = np.array(im.convert("RGBA"), dtype=np.uint8)
+            if int((arr[..., 3] < 240).sum()) > 1000:
+                return arr[..., 3] >= 128
+            return arr[..., :3].min(axis=2) < 244
+
+        a1 = _fg_mask(views[1])
+        a3 = _fg_mask(views[3])
+        ys1, xs1 = np.nonzero(a1)
+        ys3, xs3 = np.nonzero(a3)
+        if ys1.size == 0 or ys3.size == 0:
+            return views
+
+        w_full1 = int(xs1.max() - xs1.min() + 1)
+        h_full1 = int(ys1.max() - ys1.min() + 1)
+        w_full3 = int(xs3.max() - xs3.min() + 1)
+        h_full3 = int(ys3.max() - ys3.min() + 1)
+
+        # Architectural / wide vehicle guard: never warp multi-pillar dioramas or trucks
+        if (
+            h_full1 < int(0.15 * H)
+            or h_full3 < int(0.15 * H)
+            or (w_full1 / max(1, h_full1)) > 0.65
+            or (w_full3 / max(1, h_full3)) > 0.65
+        ):
+            return views
+
+        s_close = np.ones((1, max(3, int(round(0.003 * W)))), dtype=bool)
+        a1_c = ndimage.binary_closing(a1, structure=s_close)
+        a3_c = ndimage.binary_closing(a3, structure=s_close)
+
+        raw_delta = np.full(H, np.nan, dtype=np.float32)
+        min_w = max(16.0, 0.03 * float(W))
+        for y in range(H):
+            x1 = np.flatnonzero(a1_c[y])
+            x3 = np.flatnonzero(a3_c[y])
+            if float(x1.size) < min_w or float(x3.size) < min_w:
+                continue
+            span1 = float(x1[-1] - x1[0] + 1)
+            span3 = float(x3[-1] - x3[0] + 1)
+            if (float(x1.size) / span1) < 0.84 or (float(x3.size) / span3) < 0.84:
+                continue
+            ratio = span1 / span3
+            if ratio < 0.78 or ratio > 1.28:
+                continue
+            c1 = 0.5 * float(x1[0] + x1[-1])
+            c3 = 0.5 * float(x3[0] + x3[-1])
+            raw_delta[y] = c1 + c3 - float(W - 1)
+
+        valid_y = np.flatnonzero(~np.isnan(raw_delta))
+        if valid_y.size < max(16, int(0.60 * min(h_full1, h_full3))):
+            return views
+
+        ys = np.arange(H, dtype=np.float32)
+        interp_delta = np.interp(ys, valid_y.astype(np.float32), raw_delta[valid_y])
+        dist_out = np.maximum(0.0, np.maximum(float(valid_y[0]) - ys, ys - float(valid_y[-1])))
+        decay = np.exp(-0.5 * ((dist_out / (0.04 * float(H))) ** 2))
+        med = float(np.median(raw_delta[valid_y]))
+        interp_delta = med + (interp_delta - med) * decay
+
+        smooth_delta = ndimage.gaussian_filter1d(interp_delta, sigma=0.045 * float(H), mode="nearest")
+        deadzone = 0.005 * float(W)
+        eff = np.sign(smooth_delta) * np.maximum(0.0, np.abs(smooth_delta) - deadzone)
+
+        xs1_min, xs1_max = float(xs1.min()), float(xs1.max())
+        xs3_min, xs3_max = float(xs3.min()), float(xs3.max())
+        max_neg = min(0.035 * float(W), max(0.0, min(xs1_min, xs3_min) - 12.0))
+        max_pos = min(0.035 * float(W), max(0.0, float(W - 13) - max(xs1_max, xs3_max)))
+        dx = np.clip(-0.5 * eff, -max_neg, max_pos).astype(np.float32)
+
+        max_step = 0.075
+        for y in range(1, H):
+            dx[y] = min(float(dx[y - 1]) + max_step, max(float(dx[y - 1]) - max_step, float(dx[y])))
+        for y in range(H - 2, -1, -1):
+            dx[y] = min(float(dx[y + 1]) + max_step, max(float(dx[y + 1]) - max_step, float(dx[y])))
+
+        if float(np.max(np.abs(dx))) < 1.5:
+            return views
+
+        def _shift_rows_premult(im: Image.Image, dx_arr: np.ndarray) -> Image.Image:
+            arr = np.array(im.convert("RGBA"), dtype=np.float32)
+            a = arr[..., 3:4] / 255.0
+            premult = np.concatenate([arr[..., :3] * a, arr[..., 3:4]], axis=-1)
+            src_x = np.arange(W, dtype=np.float32)[None, :] - dx_arr[:, None]
+            x0 = np.floor(src_x).astype(np.int32)
+            t = (src_x - x0)[..., None]
+            x1 = x0 + 1
+            m0 = (x0 >= 0) & (x0 < W)
+            m1 = (x1 >= 0) & (x1 < W)
+            x0c = np.clip(x0, 0, W - 1)
+            x1c = np.clip(x1, 0, W - 1)
+            row_idx = np.arange(H, dtype=np.int32)[:, None]
+            interp = premult[row_idx, x0c] * m0[..., None] * (1.0 - t) + premult[row_idx, x1c] * m1[..., None] * t
+            alpha_out = np.clip(interp[..., 3:4], 0.0, 255.0)
+            rgb_out = np.where(alpha_out > 1e-3, interp[..., :3] * (255.0 / np.maximum(alpha_out, 1e-3)), 0.0)
+            out_u8 = np.clip(np.rint(np.concatenate([rgb_out, alpha_out], axis=-1)), 0, 255).astype(np.uint8)
+            return Image.fromarray(out_u8, mode="RGBA")
+
+        v1_out = _shift_rows_premult(views[1], dx)
+        v3_out = _shift_rows_premult(views[3], dx)
+        print(
+            f"[pixal3d] MV projective 90/270 profile consistency: dx=[{float(dx.min()):+.1f}..{float(dx.max()):+.1f}]px",
+            flush=True,
+        )
+        return [views[0], v1_out, views[2], v3_out]
+    except Exception as exc:
+        print(f"[pixal3d] Warning: MV projective 90/270 profile consistency skipped: {exc}", flush=True)
+        return views
 
 
 def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optional[List[Any]] = None) -> Dict[str, Any]:
@@ -1900,6 +2047,120 @@ def _filter_solid_mesh_components(
     return new_v, new_f
 
 
+def _split_large_chart_cpu(
+    verts_i: torch.Tensor,
+    faces_i: torch.Tensor,
+    vmap_i: torch.Tensor,
+    max_faces: int = 10_000,
+) -> List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Split oversized flat UV clusters along longest bbox axis so xatlas stays O(N) instead of O(N^2)."""
+    if faces_i.shape[0] <= max_faces:
+        return [(verts_i, faces_i, vmap_i)]
+
+    v_np = verts_i.numpy()
+    f_np = faces_i.numpy()
+    vm_np = vmap_i.numpy()
+    work: List[np.ndarray] = [f_np]
+    out: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    while work:
+        sub_f = work.pop()
+        if sub_f.shape[0] == 0:
+            continue
+        if sub_f.shape[0] <= max_faces:
+            used_v, inv = np.unique(sub_f.ravel(), return_inverse=True)
+            sub_verts = torch.from_numpy(np.ascontiguousarray(v_np[used_v], dtype=np.float32))
+            sub_faces = torch.from_numpy(np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.int32))
+            sub_vmap = torch.from_numpy(np.ascontiguousarray(vm_np[used_v]))
+            out.append((sub_verts, sub_faces, sub_vmap))
+            continue
+
+        centroids = v_np[sub_f].mean(axis=1)
+        span = centroids.max(axis=0) - centroids.min(axis=0)
+        axis = int(np.argmax(span))
+        order = np.argsort(centroids[:, axis], kind="mergesort")
+        half = len(order) // 2
+        work.append(sub_f[order[half:]])
+        work.append(sub_f[order[:half]])
+
+    return out
+
+
+def _fast_bounded_uv_unwrap(
+    cm: Any,
+    max_cluster_faces: int = 10_000,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """GPU chart clustering with bounded cluster size so CPU xatlas never stalls on large flat slabs."""
+    from cumesh.xatlas import Atlas
+
+    t_uv = time.time()
+    cm.remove_degenerate_faces()
+    cm.compute_charts(
+        threshold_cone_half_angle_rad=float(np.radians(65.0)),
+        refine_iterations=12,
+        global_iterations=2,
+        smooth_strength=1,
+        area_penalty_weight=0.5,
+    )
+    new_vertices, new_faces = cm.read()
+    num_charts, _charts_id, chart_vmap, chart_faces, chart_vertex_offset, chart_face_offset = cm.read_atlas_charts()
+
+    chart_vertices = new_vertices[chart_vmap].cpu().float()
+    chart_faces = chart_faces.cpu().int()
+    chart_vertex_offset = chart_vertex_offset.cpu()
+    chart_face_offset = chart_face_offset.cpu()
+    chart_vmap = chart_vmap.cpu()
+
+    atlas = Atlas()
+    sub_vmaps: List[torch.Tensor] = []
+    split_count = 0
+    max_orig = 0
+
+    for i in range(int(num_charts)):
+        f0 = int(chart_face_offset[i])
+        f1 = int(chart_face_offset[i + 1])
+        v0 = int(chart_vertex_offset[i])
+        v1 = int(chart_vertex_offset[i + 1])
+        if f1 <= f0 or v1 <= v0:
+            continue
+        c_faces = (chart_faces[f0:f1] - v0).contiguous()
+        c_verts = chart_vertices[v0:v1].contiguous()
+        c_vmap = chart_vmap[v0:v1].contiguous()
+        n_f = int(c_faces.shape[0])
+        if n_f > max_orig:
+            max_orig = n_f
+        if n_f > max_cluster_faces:
+            split_count += 1
+        for sv, sf, svm in _split_large_chart_cpu(c_verts, c_faces, c_vmap, max_faces=max_cluster_faces):
+            atlas.add_mesh(sv, sf)
+            sub_vmaps.append(svm)
+
+    atlas.compute_charts()
+    atlas.pack_charts()
+
+    vmaps: List[torch.Tensor] = []
+    faces_list: List[torch.Tensor] = []
+    uvs_list: List[torch.Tensor] = []
+    cnt = 0
+    for i in range(len(sub_vmaps)):
+        vmap, x_faces, x_uvs = atlas.get_mesh(i)
+        vmaps.append(sub_vmaps[i][vmap.long()])
+        faces_list.append(x_faces + cnt)
+        uvs_list.append(x_uvs)
+        cnt += int(vmap.shape[0])
+
+    vmaps_t = torch.cat(vmaps, dim=0)
+    out_verts = new_vertices.cpu()[vmaps_t.long()]
+    out_faces = torch.cat(faces_list, dim=0)
+    out_uvs = torch.cat(uvs_list, dim=0)
+    print(
+        f"[pixal3d] Bounded UV unwrap: {int(num_charts)} -> {len(sub_vmaps)} sub-charts "
+        f"(split {split_count} >{max_cluster_faces}, max_orig={max_orig}) in {time.time() - t_uv:.2f}s",
+        flush=True,
+    )
+    return out_verts, out_faces, out_uvs, vmaps_t
+
+
 def _solid_to_glb(
     vertices: torch.Tensor,
     faces: torch.Tensor,
@@ -2051,16 +2312,20 @@ def _solid_to_glb(
         cm.fill_holes(max_hole_perimeter=3e-2)
         cm.unify_face_orientations()
 
-    out_vertices, out_faces, out_uvs, out_vmaps = cm.uv_unwrap(
-        compute_charts_kwargs={
-            "threshold_cone_half_angle_rad": np.radians(90.0),
-            "refine_iterations": 0,
-            "global_iterations": 1,
-            "smooth_strength": 1,
-        },
-        return_vmaps=True,
-        verbose=False,
-    )
+    try:
+        out_vertices, out_faces, out_uvs, out_vmaps = _fast_bounded_uv_unwrap(cm, max_cluster_faces=10_000)
+    except Exception as uv_exc:
+        print(f"[pixal3d] Warning: bounded UV unwrap fallback to standard uv_unwrap: {uv_exc}", flush=True)
+        out_vertices, out_faces, out_uvs, out_vmaps = cm.uv_unwrap(
+            compute_charts_kwargs={
+                "threshold_cone_half_angle_rad": np.radians(90.0),
+                "refine_iterations": 0,
+                "global_iterations": 1,
+                "smooth_strength": 1,
+            },
+            return_vmaps=True,
+            verbose=False,
+        )
     out_vertices = out_vertices.cuda()
     out_faces = out_faces.cuda()
     out_uvs = out_uvs.cuda()
@@ -2432,14 +2697,15 @@ def _warmup_on_boot() -> None:
         except Exception as load_exc:
             print(f"[pixal3d] Notice: load_autotune_cache skipped: {load_exc}", flush=True)
 
-        _preload_moge_model()
+        if PRELOAD_PIPELINE_MODE != "mv":
+            _preload_moge_model()
 
         if _AUTOTUNE_SEEDED and os.environ.get("FORCE_FULL_KERNEL_WARMUP", "0") != "1":
-            _BOOT_METRICS["kernel_warmup_mode"] = "fast_baked_autotune_and_moge2"
+            _BOOT_METRICS["kernel_warmup_mode"] = f"fast_baked_autotune_{PRELOAD_PIPELINE_MODE}"
             _BOOT_METRICS["kernel_warmup_sec"] = round(time.time() - t0, 2)
             print(
                 f"[pixal3d] Fast boot warmup complete in {_BOOT_METRICS['kernel_warmup_sec']}s "
-                f"(autotune_seeded={_AUTOTUNE_SEEDED})",
+                f"(mode={PRELOAD_PIPELINE_MODE}, autotune_seeded={_AUTOTUNE_SEEDED})",
                 flush=True,
             )
             return
@@ -2535,11 +2801,16 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     is_first_job = _JOBS_SERVED == 1
 
     if inp.get("warmup_only"):
-        get_single_pipeline()
+        warm_mode = str(inp.get("warmup_mode") or PRELOAD_PIPELINE_MODE).strip().lower()
+        if warm_mode == "mv":
+            get_mv_pipeline()
+        else:
+            get_single_pipeline()
         out_warm: Dict[str, Any] = {
             "ok": True,
             "engine": "pixal3d",
             "warmed": True,
+            "active_gpu_mode": _ACTIVE_GPU_MODE,
             "is_first_job": is_first_job,
             "boot_metrics": _BOOT_METRICS,
             "elapsed_sec": round(time.time() - t_start, 2),
@@ -2813,7 +3084,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
 if __name__ == "__main__":
     if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
-        get_single_pipeline()
+        if PRELOAD_PIPELINE_MODE == "mv":
+            get_mv_pipeline()
+        else:
+            get_single_pipeline()
         if os.environ.get("WARMUP_KERNELS_ON_BOOT", "1") == "1":
             _warmup_on_boot()
     runpod.serverless.start({"handler": handler})

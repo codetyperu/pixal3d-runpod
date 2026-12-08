@@ -995,8 +995,7 @@ def _min_cut(nbr: torch.Tensor, cap: torch.Tensor, s_cap: torch.Tensor, t_cap: t
     valid = nbr >= 0
     j = nbr.clamp(min=0)
     rev = (nbr[j] == torch.arange(n, device=device)[:, None, None]).int().argmax(-1)  # nbr[j, rev] == i
-    tol = (1e-5 if cap.dtype == torch.float32 else 1e-10) * float(cap.max()) if cap.numel() else 0.0
-    max_iters = max(4096, 4 * n)
+    tol = 1e-12 * float(cap.max()) if cap.numel() else 0.0
     r = torch.where(valid, cap, torch.zeros_like(cap))
     rt = t_cap.clone()
     e = s_cap.clone()
@@ -1014,7 +1013,7 @@ def _min_cut(nbr: torch.Tensor, cap: torch.Tensor, s_cap: torch.Tensor, t_cap: t
 
     h = global_relabel()
     it = 0
-    while it < max_iters:
+    while True:
         throw_exception_if_processing_interrupted()
         if not bool(((e > tol) & (h < big)).any()):
             break
@@ -1041,7 +1040,7 @@ def _min_cut(nbr: torch.Tensor, cap: torch.Tensor, s_cap: torch.Tensor, t_cap: t
     return global_relabel() >= big
 
 
-def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, max_steps: int = 256):
+def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, max_steps: int = 1024):
     """Returns locate(points) -> containing tet per point (-1 outside the hull, or a walk not done in max_steps), by
     stochastic visibility walks from the nearest triangulated vertex. The per-tet setup is done once here, the points
     come in batches.
@@ -1079,11 +1078,8 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
     vert_tet = torch.full((tet_pts.shape[0],), -1, dtype=torch.long, device=device)
     vert_tet[tets.reshape(-1)] = torch.arange(tets.shape[0], device=device).repeat_interleave(4)
     used = torch.nonzero(vert_tet >= 0).squeeze(1)  # qhull leaves out near-duplicate points
-    # non-degenerate micro-triangles so _build_udf_tree uses GPU CuBVH instead of CPU cKDTree
-    start = tet_pts[used].float()[:, None].repeat(1, 3, 1)
-    if start.shape[0] > 0:
-        start[:, 1, 0] += 1e-6
-        start[:, 2, 1] += 1e-6
+    # nearest triangulated vertex, as the closest of zero-area triangles
+    start = tet_pts[used].float()[:, None].expand(-1, 3, -1)
     tree = _build_udf_tree(start)
     gen = torch.Generator(device=device).manual_seed(0)
 
@@ -1094,8 +1090,8 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
             cur = vert_tet[used[_udf_exact(q.float(), start, k=1, tree=tree)[2]]]
             found = torch.full((q.shape[0],), -1, dtype=torch.long, device=device)
             todo = torch.arange(q.shape[0], device=device)
-            for step_i in range(max_steps):
-                if (step_i & 15) == 0 and todo.numel() == 0:
+            for _ in range(max_steps):
+                if todo.numel() == 0:
                     break
                 t = cur[todo]
                 outside = (n[t] * q[todo][:, None, :]).sum(-1) < d[t]
