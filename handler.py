@@ -44,7 +44,19 @@ os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 os.environ.setdefault("ATTN_BACKEND", "flash_attn")
-os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"] = "/tmp/flex_gemm_autotune.json"
+BAKED_AUTOTUNE_CACHE = os.environ.get("BAKED_AUTOTUNE_CACHE", "/app/flex_gemm_autotune.json")
+RUNTIME_AUTOTUNE_CACHE = "/tmp/flex_gemm_autotune.json"
+_AUTOTUNE_SEEDED = False
+if os.path.isfile(BAKED_AUTOTUNE_CACHE) and os.path.getsize(BAKED_AUTOTUNE_CACHE) > 32:
+    try:
+        import shutil as _shutil
+
+        if not os.path.isfile(RUNTIME_AUTOTUNE_CACHE):
+            _shutil.copyfile(BAKED_AUTOTUNE_CACHE, RUNTIME_AUTOTUNE_CACHE)
+        _AUTOTUNE_SEEDED = True
+    except OSError as _seed_err:
+        print(f"[pixal3d] Warning: could not seed autotune cache: {_seed_err}", flush=True)
+os.environ["FLEX_GEMM_AUTOTUNE_CACHE_PATH"] = RUNTIME_AUTOTUNE_CACHE
 
 for p in ("/opt/Pixal3D", "/opt/TRELLIS.2"):
     if p not in sys.path and os.path.isdir(p):
@@ -1208,9 +1220,9 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
                 print(f"[pixal3d] MV DINO orientation check skipped: {d_exc}", flush=True)
 
         if dino_delta is not None:
-            should_swap = (px_ratio < 0.85 and dino_delta <= 0.02) or (px_ratio < 1.05 and dino_delta < -0.04)
+            should_swap = (px_ratio < 0.72 and dino_delta <= 0.02) or (px_ratio < 1.05 and dino_delta < -0.04)
         else:
-            should_swap = px_ratio < 0.85
+            should_swap = px_ratio < 0.72
 
         print(
             f"[pixal3d] MV side-profile orientation check: px_ratio={px_ratio:.3f} dino_delta={dino_delta} swapped={should_swap}",
@@ -1251,6 +1263,9 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
                     x1 = np.where(a1[y])[0]
                     x3 = np.where(a3[y])[0]
                     if x0.size < 32 or x1.size < 32 or x3.size < 32:
+                        continue
+                    c0_r = 0.5 * float(x0[0] + x0[-1])
+                    if abs(c0_r - center) > 14.0:
                         continue
                     w0_r = int(x0[-1] - x0[0] + 1)
                     w1_r = int(x1[-1] - x1[0] + 1)
@@ -1774,6 +1789,141 @@ def encode_glb_inline(
     )
 
 
+def _export_autotune_cache_b64() -> Optional[str]:
+    """Flush FlexGEMM autotune cache and return gzipped base64 for harvesting baked RTX 5090 configs."""
+    try:
+        import flex_gemm.utils as _fg_utils
+
+        _fg_utils.save_autotune_cache(RUNTIME_AUTOTUNE_CACHE)
+    except Exception as exc:
+        print(f"[pixal3d] Notice: save_autotune_cache skipped: {exc}", flush=True)
+
+    if not os.path.isfile(RUNTIME_AUTOTUNE_CACHE):
+        return None
+    try:
+        with open(RUNTIME_AUTOTUNE_CACHE, "rb") as fh:
+            raw_bytes = fh.read()
+        if not raw_bytes:
+            return None
+        return base64.b64encode(gzip.compress(raw_bytes, compresslevel=6)).decode("ascii")
+    except Exception as exc:
+        print(f"[pixal3d] Warning: could not read autotune cache: {exc}", flush=True)
+        return None
+
+
+def _make_synthetic_warmup_rgba(size: int = 512) -> Image.Image:
+    """Create a deterministic shaded sphere RGBA image offline for zero-network boot kernel warmup."""
+    coords = np.linspace(-1.0, 1.0, size, dtype=np.float32)
+    yy, xx = np.meshgrid(coords, coords, indexing="ij")
+    r2 = xx * xx + yy * yy
+    rad = 0.72
+    inside = r2 <= rad * rad
+    nz = np.sqrt(np.clip(rad * rad - r2, 0.0, None)) / rad
+    nx = np.where(inside, xx / rad, 0.0)
+    ny = np.where(inside, yy / rad, 0.0)
+    shade = np.clip(0.35 + 0.65 * np.maximum(0.0, 0.35 * nx - 0.55 * ny + 0.75 * nz), 0.0, 1.0)
+
+    rgba = np.zeros((size, size, 4), dtype=np.uint8)
+    rgba[..., 0] = np.where(inside, np.clip(shade * 225.0, 0, 255), 0).astype(np.uint8)
+    rgba[..., 1] = np.where(inside, np.clip(shade * 195.0, 0, 255), 0).astype(np.uint8)
+    rgba[..., 2] = np.where(inside, np.clip(shade * 165.0, 0, 255), 0).astype(np.uint8)
+    rgba[..., 3] = np.where(inside, 255, 0).astype(np.uint8)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def _warmup_on_boot() -> None:
+    """Preload MoGe-2 and compile/autotune FlexGEMM + Triton kernels before RunPod marks the worker ready."""
+    global _BOOT_METRICS
+    _BOOT_METRICS["autotune_seeded"] = _AUTOTUNE_SEEDED
+    if not torch.cuda.is_available():
+        return
+
+    t0 = time.time()
+    pipe: Any = None
+    mesh_list: Any = None
+    mesh: Any = None
+    try:
+        from flex_gemm.ops.grid_sample import grid_sample_3d
+
+        pipe = get_single_pipeline()
+        synth_rgba = _make_synthetic_warmup_rgba(512)
+        img_prep = pipe.preprocess_image(synth_rgba)
+        cam_params = _estimate_camera_params(img_prep, manual_fov=-1.0)
+
+        with torch.inference_mode():
+            mesh_list, (_, _, grid_res) = pipe.run(
+                img_prep,
+                camera_params=cam_params,
+                seed=42,
+                sparse_structure_sampler_params={
+                    "steps": 2,
+                    "guidance_strength": 7.5,
+                    "guidance_rescale": 0.7,
+                    "rescale_t": 5.0,
+                },
+                shape_slat_sampler_params={
+                    "steps": 2,
+                    "guidance_strength": 7.5,
+                    "guidance_rescale": 0.5,
+                    "rescale_t": 3.0,
+                },
+                tex_slat_sampler_params={
+                    "steps": 2,
+                    "guidance_strength": 1.0,
+                    "guidance_rescale": 0.0,
+                    "rescale_t": 3.0,
+                },
+                preprocess_image=False,
+                return_latent=True,
+                pipeline_type="1536_cascade",
+                max_num_tokens=49152,
+            )
+            mesh = mesh_list[0]
+            if getattr(mesh, "coords", None) is not None and mesh.coords.shape[0] > 0:
+                grid_t = (
+                    torch.tensor([grid_res, grid_res, grid_res], dtype=torch.int32, device=mesh.coords.device)
+                    if isinstance(grid_res, int)
+                    else torch.as_tensor(grid_res, dtype=torch.int32, device=mesh.coords.device)
+                )
+                probe_pts = (mesh.coords[: min(1024, mesh.coords.shape[0])].float() + 0.5).reshape(1, -1, 3)
+                _ = grid_sample_3d(
+                    mesh.attrs,
+                    torch.cat([torch.zeros_like(mesh.coords[:, :1]), mesh.coords], dim=-1),
+                    shape=torch.Size([1, mesh.attrs.shape[1], *grid_t.tolist()]),
+                    grid=probe_pts,
+                    mode="trilinear",
+                )
+
+        try:
+            import flex_gemm.utils as _fg_utils
+
+            _fg_utils.save_autotune_cache(RUNTIME_AUTOTUNE_CACHE)
+        except Exception as save_exc:
+            print(f"[pixal3d] Notice: boot autotune save skipped: {save_exc}", flush=True)
+
+        _BOOT_METRICS["kernel_warmup_sec"] = round(time.time() - t0, 2)
+        print(
+            f"[pixal3d] Boot kernel + MoGe-2 warmup complete in {_BOOT_METRICS['kernel_warmup_sec']}s (autotune_seeded={_AUTOTUNE_SEEDED})",
+            flush=True,
+        )
+    except Exception as exc:
+        _BOOT_METRICS["kernel_warmup_sec"] = round(time.time() - t0, 2)
+        _BOOT_METRICS["kernel_warmup_error"] = str(exc)[:300]
+        print(f"[pixal3d] Warning: boot kernel warmup skipped: {exc}", flush=True)
+    finally:
+        try:
+            del mesh_list
+            del mesh
+        except Exception:
+            pass
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        if pipe is not None:
+            _restore_pipeline_to_gpu(pipe)
+
+
 def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     global _JOBS_SERVED
     t_start = time.time()
@@ -1784,7 +1934,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
     if inp.get("warmup_only"):
         get_single_pipeline()
-        return {
+        out_warm: Dict[str, Any] = {
             "ok": True,
             "engine": "pixal3d",
             "warmed": True,
@@ -1792,6 +1942,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "boot_metrics": _BOOT_METRICS,
             "elapsed_sec": round(time.time() - t_start, 2),
         }
+        if inp.get("export_autotune_cache"):
+            out_warm["autotune_cache_gz_base64"] = _export_autotune_cache_b64()
+            out_warm["device_name"] = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
+        return out_warm
 
     pipeline_type = str(inp.get("pipeline_type") or "1536_cascade")
     if pipeline_type not in VALID_PIPELINE_TYPES:
@@ -1953,7 +2107,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             t_up = time.time()
             try:
                 final_glb_url = upload_glb_direct(glb_path, upload_url, public_glb_url)
-                return {
+                res_up: Dict[str, Any] = {
                     "glb_url": final_glb_url,
                     "engine": "pixal3d_mv" if is_mv else "pixal3d",
                     "seed": seed,
@@ -1968,6 +2122,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     "is_first_job": is_first_job,
                     "boot_metrics": _BOOT_METRICS,
                 }
+                if bool(inp.get("include_autotune_cache", False)):
+                    res_up["autotune_cache_gz_base64"] = _export_autotune_cache_b64()
+                    res_up["device_name"] = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
+                return res_up
             except Exception as up_err:
                 print(f"[pixal3d] Warning: direct upload failed, falling back to inline gzip: {up_err}", flush=True)
 
@@ -1986,7 +2144,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             front_camera_params=front_camera_params,
             is_mv=is_mv,
         )
-        return {
+        res_inline: Dict[str, Any] = {
             "glb_gz_base64": glb_gz_b64,
             "engine": "pixal3d_mv" if is_mv else "pixal3d",
             "seed": seed,
@@ -2001,6 +2159,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "is_first_job": is_first_job,
             "boot_metrics": _BOOT_METRICS,
         }
+        if bool(inp.get("include_autotune_cache", False)):
+            res_inline["autotune_cache_gz_base64"] = _export_autotune_cache_b64()
+            res_inline["device_name"] = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
+        return res_inline
     finally:
         try:
             del mesh_list
@@ -2027,4 +2189,6 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 if __name__ == "__main__":
     if os.environ.get("PRELOAD_MODEL_ON_BOOT", "1") == "1":
         get_single_pipeline()
+        if os.environ.get("WARMUP_KERNELS_ON_BOOT", "1") == "1":
+            _warmup_on_boot()
     runpod.serverless.start({"handler": handler})

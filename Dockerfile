@@ -130,6 +130,6 @@ RUN mkdir -p /opt/models/torch \
     && python3 -c "from huggingface_hub import snapshot_download; snapshot_download('camenduru/dinov3-vitl16-pretrain-lvd1689m', local_dir='/opt/models/dinov3'); snapshot_download('Ruicheng/moge-2-vitl', local_dir='/opt/models/moge2')"
 
 WORKDIR /app
-COPY handler.py cellocut_remesh.py /app/
+COPY handler.py cellocut_remesh.py flex_gemm_autotune.json /app/
 
 CMD ["python3", "-u", "/app/handler.py"]
