@@ -185,6 +185,80 @@ def _has_alpha_cutout(img: Image.Image) -> bool:
     return float((arr[:, :, 3] < 240).mean()) > 0.02
 
 
+def _protect_uniform_bg_cutout_np(rgb_u8: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
+    """Protect white/light line-art interiors from BiRefNet dropout on uniform backdrops."""
+    from scipy import ndimage
+
+    out = mask_u8.copy()
+    h, w = out.shape
+    if h < 16 or w < 16:
+        return out
+
+    inset = min(8, max(2, int(round(min(h, w) * 0.004))))
+    border_samples = np.concatenate(
+        [
+            rgb_u8[0, :],
+            rgb_u8[-1, :],
+            rgb_u8[:, 0],
+            rgb_u8[:, -1],
+            rgb_u8[inset, :],
+            rgb_u8[-1 - inset, :],
+        ],
+        axis=0,
+    )
+    bg_rgb = np.median(border_samples.astype(np.int16), axis=0)
+    border_diff = np.max(np.abs(border_samples.astype(np.int16) - bg_rgb), axis=-1)
+    if float((border_diff <= 24).mean()) < 0.85:
+        return out
+
+    bg_diff = np.max(np.abs(rgb_u8.astype(np.int16) - bg_rgb), axis=-1)
+    max_nb = ndimage.maximum_filter(rgb_u8.astype(np.int16), size=(3, 3, 1))
+    min_nb = ndimage.minimum_filter(rgb_u8.astype(np.int16), size=(3, 3, 1))
+    grad = np.max(max_nb - min_nb, axis=-1)
+
+    ink_or_fg = (mask_u8 >= 128) | (bg_diff >= 42) | ((bg_diff >= 20) & (grad >= 22))
+    r_close = max(2, min(5, int(round(min(h, w) * 0.002))))
+    closed_barrier = ndimage.binary_closing(ink_or_fg, structure=np.ones((2 * r_close + 1, 2 * r_close + 1), dtype=bool))
+
+    passable = (~closed_barrier) & (bg_diff <= 22)
+    lbl_bg, _ = ndimage.label(passable)
+    border_ids = np.unique(np.concatenate([lbl_bg[0, :], lbl_bg[-1, :], lbl_bg[:, 0], lbl_bg[:, -1]]))
+    border_ids = border_ids[border_ids > 0]
+    outside_air = np.isin(lbl_bg, border_ids)
+
+    out[ink_or_fg & (bg_diff >= 28)] = 255
+    fg_area = max(1, int((~outside_air).sum()))
+    min_hole_area = max(160, int(round(fg_area * 0.0008)))
+
+    holes = (~outside_air) & (out < 180)
+    lbl_h, num_h = ndimage.label(holes)
+    if num_h > 0:
+        counts = np.bincount(lbl_h.ravel())
+        for hid in range(1, num_h + 1):
+            area = int(counts[hid])
+            if area == 0:
+                continue
+            comp = lbl_h == hid
+            mean_a = float(out[comp].mean())
+            min_a = int(out[comp].min())
+            bg_close = float((bg_diff[comp] <= 18).mean())
+            bg_far = float((bg_diff[comp] >= 42).mean())
+            wall = ndimage.binary_dilation(comp, iterations=1) & (~comp)
+            wall_dark = float((bg_diff[wall] >= 28).mean()) if wall.any() else 0.0
+            is_genuine = (
+                area >= min_hole_area
+                and mean_a <= 52.0
+                and min_a <= 16
+                and bg_close >= 0.94
+                and bg_far < 0.02
+                and wall_dark >= 0.80
+            )
+            if not is_genuine:
+                out[comp] = 255
+
+    return out
+
+
 class _LazyBiRefNetRembg:
     """Zero-boot-cost passthrough for pre-cut RGBA inputs with lazy ZhengPeng7/BiRefNet fallback for opaque images."""
 
@@ -234,8 +308,13 @@ class _LazyBiRefNetRembg:
 
         mask_u8 = np.clip(preds * 255.0, 0, 255).astype(np.uint8)
         mask_pil = Image.fromarray(mask_u8, mode="L").resize((orig_w, orig_h), Image.Resampling.BILINEAR)
-        rgba = image.convert("RGBA")
-        rgba.putalpha(mask_pil)
+        rgb_pil = image.convert("RGB")
+        protected_u8 = _protect_uniform_bg_cutout_np(
+            np.asarray(rgb_pil, dtype=np.uint8),
+            np.asarray(mask_pil, dtype=np.uint8),
+        )
+        rgba = rgb_pil.convert("RGBA")
+        rgba.putalpha(Image.fromarray(protected_u8, mode="L"))
         return rgba
 
 
@@ -546,11 +625,156 @@ def _clean_occupancy_grid_3d(
     return out, int(out.sum()) - before
 
 
+def _build_silhouette_core_mask(alpha_u8: np.ndarray, erode_px: float = 2.5) -> Tuple[np.ndarray, np.ndarray]:
+    """Builds exact 2D foreground mask + zero-bloat interior core preserving 1-3px thin limbs/ridges."""
+    from scipy import ndimage
+
+    fg = alpha_u8 >= 160
+    if not fg.any():
+        return fg, fg
+    edt = ndimage.distance_transform_edt(fg)
+    ridge = fg & (alpha_u8 >= 205) & (edt >= ndimage.maximum_filter(edt, size=3) - 1e-4) & (edt >= 1.0)
+    fg_core = (edt >= float(erode_px)) | ridge
+    return fg, fg_core
+
+
+def _enforce_stage1_silhouette_solid(
+    grid64: np.ndarray,
+    alpha_512: np.ndarray,
+    camera_params: Dict[str, float],
+) -> Tuple[np.ndarray, int]:
+    """
+    Projects exact Pixal3D camera rays from every eroded foreground pixel (plus thin-feature ridges)
+    through the 64^3 Stage-1 occupancy volume and ensures zero through-holes along covered silhouettes
+    plus connected 3D structure when the 2D silhouette is one dominant body.
+    """
+    from scipy import ndimage, spatial
+
+    out = grid64.astype(bool, copy=True)
+    if out.shape != (64, 64, 64) or alpha_512 is None or alpha_512.shape != (512, 512):
+        return out, 0
+
+    fg_512, fg_core_512 = _build_silhouette_core_mask(alpha_512, erode_px=2.5)
+    fg_256 = fg_512.reshape(256, 2, 256, 2).any(axis=(1, 3))
+    fg_core_256 = fg_core_512.reshape(256, 2, 256, 2).any(axis=(1, 3))
+    if not fg_core_256.any():
+        return out, 0
+
+    cam_angle_x = float(camera_params["camera_angle_x"])
+    cam_dist = float(camera_params["distance"])
+    mesh_scale = max(1e-4, float(camera_params.get("mesh_scale", 1.0)))
+    tan_half = math.tan(cam_angle_x / 2.0)
+
+    ys, xs = np.nonzero(fg_core_256)
+    u = (xs.astype(np.float32) + 0.5) / 256.0
+    v = (ys.astype(np.float32) + 0.5) / 256.0
+
+    iz_vals = np.arange(64, dtype=np.float32)
+    mz_vals = (0.5 * (-1.0 + 2.0 * iz_vals / 63.0)) / mesh_scale
+    depths = np.maximum(0.05, cam_dist - mz_vals)  # [64]
+
+    # Exact ProjGrid mapping scaled back to [-0.5, 0.5]^3 voxel index [0..63]
+    mx = (u[:, None] - 0.5) * 2.0 * depths[None, :] * tan_half * mesh_scale
+    my = (0.5 - v[:, None]) * 2.0 * depths[None, :] * tan_half * mesh_scale
+    ix = np.clip(np.rint(((2.0 * mx) + 1.0) * 0.5 * 63.0).astype(np.int32), 0, 63)
+    iy = np.clip(np.rint(((2.0 * my) + 1.0) * 0.5 * 63.0).astype(np.int32), 0, 63)
+    iz_grid = np.broadcast_to(np.arange(64, dtype=np.int32)[None, :], ix.shape)
+
+    occ = out[ix, iy, iz_grid]  # [K, 64]
+    hit_count = occ.sum(axis=1)
+    before_sum = int(out.sum())
+
+    cov_mask = hit_count > 0
+    uncov_mask = hit_count == 0
+
+    if uncov_mask.any():
+        if cov_mask.any():
+            occ_cov = occ[cov_mask]
+            iz_front = 63 - np.argmax(occ_cov[:, ::-1], axis=1)
+            iz_back = np.argmax(occ_cov, axis=1)
+            iz_anchor = (0.65 * iz_back + 0.35 * iz_front).astype(np.float32)
+            pts_cov = np.stack([xs[cov_mask], ys[cov_mask]], axis=-1).astype(np.float32)
+            pts_uncov = np.stack([xs[uncov_mask], ys[uncov_mask]], axis=-1).astype(np.float32)
+            tree = spatial.cKDTree(pts_cov)
+            k_nn = min(12, pts_cov.shape[0])
+            dists, idxs = tree.query(pts_uncov, k=k_nn)
+            if k_nn == 1:
+                iz_fill = iz_anchor[idxs]
+            else:
+                w = 1.0 / np.maximum(dists.astype(np.float32), 1.0)
+                w /= w.sum(axis=1, keepdims=True)
+                iz_fill = (iz_anchor[idxs] * w).sum(axis=1)
+        else:
+            iz_fill = np.full(int(uncov_mask.sum()), 31.5, dtype=np.float32)
+
+        iz_c = np.clip(np.rint(iz_fill).astype(np.int32), 1, 62)
+        uncov_idx = np.flatnonzero(uncov_mask)
+        for d_off in (-1, 0, 1):
+            zz = np.clip(iz_c + d_off, 0, 63)
+            out[ix[uncov_idx, zz], iy[uncov_idx, zz], zz] = True
+
+    thin_idx = np.flatnonzero(hit_count == 1)
+    if thin_idx.size > 0:
+        iz_only = np.argmax(occ[thin_idx], axis=1)
+        iz_prev = np.maximum(1, iz_only - 1)
+        out[ix[thin_idx, iz_prev], iy[thin_idx, iz_prev], iz_prev] = True
+
+    # Connect tiny 6-connected islands within <= 8 voxels of the main body along foreground rays,
+    # and drop residual isolated floating specks if the 2D silhouette is one dominant component.
+    lbl2d, n2d = ndimage.label(fg_256, structure=np.ones((3, 3), dtype=bool))
+    single_2d_body = False
+    if n2d == 1:
+        single_2d_body = True
+    elif n2d > 1:
+        cnt2d = np.bincount(lbl2d.ravel())
+        cnt2d[0] = 0
+        single_2d_body = (int(cnt2d.max()) / max(1, int(fg_256.sum()))) >= 0.93
+
+    lbl3, n3 = ndimage.label(out)
+    if n3 > 1:
+        cnt3 = np.bincount(lbl3.ravel())
+        cnt3[0] = 0
+        main_lbl = int(cnt3.argmax())
+        main_pts = np.argwhere(lbl3 == main_lbl)
+        tree_main = spatial.cKDTree(main_pts.astype(np.float32))
+        for cid in range(1, n3 + 1):
+            if cid == main_lbl or cnt3[cid] == 0:
+                continue
+            c_pts = np.argwhere(lbl3 == cid)
+            dists, idxs = tree_main.query(c_pts.astype(np.float32), k=1)
+            min_i = int(np.argmin(dists))
+            if float(dists[min_i]) <= 8.5:
+                p0 = c_pts[min_i].astype(np.float32)
+                p1 = main_pts[int(idxs[min_i])].astype(np.float32)
+                n_steps = max(2, int(math.ceil(float(dists[min_i]) * 2.0)))
+                ts = np.linspace(0.0, 1.0, n_steps, dtype=np.float32)[:, None]
+                seg = np.rint(p0[None, :] * (1.0 - ts) + p1[None, :] * ts).astype(np.int32)
+                seg_mx = (-1.0 + 2.0 * seg[:, 0] / 63.0) * 0.5 / mesh_scale
+                seg_my = (-1.0 + 2.0 * seg[:, 1] / 63.0) * 0.5 / mesh_scale
+                seg_mz = (-1.0 + 2.0 * seg[:, 2] / 63.0) * 0.5 / mesh_scale
+                seg_d = np.maximum(0.05, cam_dist - seg_mz)
+                su = np.clip(np.rint((0.5 + seg_mx / (2.0 * seg_d * tan_half)) * 255.0).astype(np.int32), 0, 255)
+                sv = np.clip(np.rint((0.5 - seg_my / (2.0 * seg_d * tan_half)) * 255.0).astype(np.int32), 0, 255)
+                inside_fg = fg_256[sv, su]
+                if inside_fg.all():
+                    out[seg[:, 0], seg[:, 1], seg[:, 2]] = True
+
+        if single_2d_body:
+            lbl3_after, n3_after = ndimage.label(out)
+            if n3_after > 1:
+                cnt_after = np.bincount(lbl3_after.ravel())
+                cnt_after[0] = 0
+                keep_lbl = int(cnt_after.argmax())
+                out = lbl3_after == keep_lbl
+
+    return out, int(out.sum()) - before_sum
+
+
 def _install_sparse_structure_cleanup_patch() -> None:
     """
     Patches Stage 1 (`sample_sparse_structure`, 64^3 -> 32^3) so enclosed pinholes in unseen
-    areas (e.g. crown/back of hair) are closed BEFORE shape & texture diffusion, letting the
-    flow models natively generate sharp 1536^3 geometry and genuine PBR texture without white patches.
+    areas (e.g. crown/back of hair) are closed AND every single-view foreground silhouette ray
+    is guaranteed solid occupancy BEFORE shape & texture diffusion.
     """
     global _SPARSE_CLEANUP_PATCHED
     if _SPARSE_CLEANUP_PATCHED:
@@ -592,15 +816,25 @@ def _install_sparse_structure_cleanup_patch() -> None:
             t0 = time.time()
             arr = decoded[:, 0].detach().cpu().numpy().astype(bool)
             before_vox = int(arr.sum())
+            sil_ctx = getattr(self, "_silhouette_guard_ctx", None)
+            sil_delta = 0
             for b in range(arr.shape[0]):
                 cleaned_b, _ = _clean_occupancy_grid_3d(
                     arr[b], max_hole_area=9, min_component_voxels=8
                 )
+                if sil_ctx is not None and b == 0:
+                    cleaned_b, d_sil = _enforce_stage1_silhouette_solid(
+                        cleaned_b,
+                        sil_ctx["alpha_512"],
+                        sil_ctx["camera_params"],
+                    )
+                    sil_delta += d_sil
                 arr[b] = cleaned_b
             delta_vox = int(arr.sum()) - before_vox
             decoded = torch.from_numpy(arr[:, None]).to(device=decoded.device, dtype=torch.bool)
             print(
-                f"[pixal3d] Stage-1 3D sparse pinhole+dust cleanup (64^3): {delta_vox:+d} voxels in {(time.time() - t0) * 1000:.1f}ms",
+                f"[pixal3d] Stage-1 3D sparse cleanup + silhouette solid clamp (64^3): "
+                f"{delta_vox:+d} total ({sil_delta:+d} sil) voxels in {(time.time() - t0) * 1000:.1f}ms",
                 flush=True,
             )
         except Exception as exc:
@@ -1365,6 +1599,220 @@ def _ensure_opaque_pbr_alpha(glb: Any) -> None:
         print(f"[pixal3d] Warning: _ensure_opaque_pbr_alpha skipped: {exc}", flush=True)
 
 
+@torch.no_grad()
+def _weld_residual_silhouette_holes_gpu(
+    vertices: torch.Tensor,
+    faces: torch.Tensor,
+    silhouette_rgba: Image.Image,
+    camera_params: Dict[str, float],
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    Rasterizes raw Stage-2 decoded mesh in Pixal3D camera space (512x512) and welds a watertight
+    solid slab behind any residual foreground through-holes before CelloCut solid remeshing.
+    """
+    import nvdiffrast.torch as dr
+    from scipy import ndimage, spatial
+
+    R = 512
+    im = silhouette_rgba.convert("RGBA").resize((R, R), Image.Resampling.BILINEAR)
+    alpha_512 = np.array(im, dtype=np.uint8)[:, :, 3]
+    fg_512, fg_core_512 = _build_silhouette_core_mask(alpha_512, erode_px=2.5)
+    if not fg_core_512.any() or vertices.shape[0] == 0 or faces.shape[0] == 0:
+        return vertices, faces, 0
+
+    cam_angle_x = float(camera_params["camera_angle_x"])
+    cam_dist = float(camera_params["distance"])
+    tan_half = math.tan(cam_angle_x / 2.0)
+
+    mx = vertices[:, 0]
+    my = vertices[:, 1]
+    mz = vertices[:, 2]
+    depth = (cam_dist - mz).clamp(min=0.05)
+    u_cam = 0.5 + mx / (2.0 * depth * tan_half)
+    v_cam = 0.5 - my / (2.0 * depth * tan_half)
+
+    near = max(0.05, cam_dist - 0.85)
+    far = cam_dist + 0.85
+    z_ndc = 2.0 * (depth - near) / (far - near) - 1.0
+    cam_clip = (
+        torch.stack(
+            [(u_cam * 2.0 - 1.0) * depth, (v_cam * 2.0 - 1.0) * depth, z_ndc * depth, depth],
+            dim=-1,
+        )
+        .unsqueeze(0)
+        .contiguous()
+    )
+
+    ctx = dr.RasterizeCudaContext()
+    rast_cam, _ = dr.rasterize(ctx, cam_clip, faces.int(), [R, R])
+    cam_hit_t = rast_cam[0, ..., 3] > 0
+    mz_buf_t = dr.interpolate(mz.unsqueeze(0).unsqueeze(-1).contiguous(), rast_cam, faces.int())[0][0, ..., 0]
+
+    cam_hit = cam_hit_t.detach().cpu().numpy()
+    mz_buf = mz_buf_t.detach().cpu().numpy()
+
+    hole_mask = fg_core_512 & (~cam_hit)
+    n_hole_px = int(hole_mask.sum())
+    if n_hole_px < 4:
+        return vertices, faces, 0
+
+    patch_mask = ndimage.binary_dilation(hole_mask, structure=np.ones((7, 7), dtype=bool)) & fg_512
+    hit_ys, hit_xs = np.nonzero(cam_hit)
+    if hit_xs.size == 0:
+        return vertices, faces, 0
+
+    # Active quad corners in [0..R] x [0..R]
+    corners = np.zeros((R + 1, R + 1), dtype=bool)
+    corners[:-1, :-1] |= patch_mask
+    corners[:-1, 1:] |= patch_mask
+    corners[1:, :-1] |= patch_mask
+    corners[1:, 1:] |= patch_mask
+    cy, cx = np.nonzero(corners)
+    n_c = cx.size
+    if n_c == 0:
+        return vertices, faces, 0
+
+    hit_pts = np.stack([hit_xs.astype(np.float32) + 0.5, hit_ys.astype(np.float32) + 0.5], axis=-1)
+    hit_mz = (mz_buf[hit_ys, hit_xs] - 0.008).astype(np.float32)
+    corner_pts = np.stack([cx.astype(np.float32), cy.astype(np.float32)], axis=-1)
+
+    tree = spatial.cKDTree(hit_pts)
+    k_nn = min(12, hit_pts.shape[0])
+    dists, idxs = tree.query(corner_pts, k=k_nn)
+    if k_nn == 1:
+        mz_c = hit_mz[idxs]
+    else:
+        w = 1.0 / np.maximum(dists.astype(np.float32), 1.0)
+        w /= w.sum(axis=1, keepdims=True)
+        mz_c = (hit_mz[idxs] * w).sum(axis=1)
+    mz_c = np.clip(mz_c, -0.45, 0.45)
+
+    u_c = cx.astype(np.float32) / float(R)
+    v_c = cy.astype(np.float32) / float(R)
+    half_thick = 0.014
+
+    def _pts_at_mz(mz_arr: np.ndarray) -> np.ndarray:
+        d_arr = np.maximum(0.05, cam_dist - mz_arr)
+        mx_arr = (u_c - 0.5) * 2.0 * d_arr * tan_half
+        my_arr = (0.5 - v_c) * 2.0 * d_arr * tan_half
+        return np.stack([mx_arr, my_arr, mz_arr], axis=-1).astype(np.float32)
+
+    v_front = _pts_at_mz(mz_c + half_thick)
+    v_back = _pts_at_mz(mz_c - half_thick)
+    patch_v_np = np.concatenate([v_front, v_back], axis=0)
+
+    corner_id = np.full((R + 1, R + 1), -1, dtype=np.int32)
+    corner_id[cy, cx] = np.arange(n_c, dtype=np.int32)
+
+    py, px = np.nonzero(patch_mask)
+    tl = corner_id[py, px]
+    tr = corner_id[py, px + 1]
+    bl = corner_id[py + 1, px]
+    br = corner_id[py + 1, px + 1]
+
+    tri_groups = [
+        np.stack([tl, bl, br], axis=-1),
+        np.stack([tl, br, tr], axis=-1),
+        np.stack([tl + n_c, br + n_c, bl + n_c], axis=-1),
+        np.stack([tl + n_c, tr + n_c, br + n_c], axis=-1),
+    ]
+
+    edge_top = (py == 0) | (~patch_mask[np.maximum(0, py - 1), px])
+    if edge_top.any():
+        tl_e, tr_e = tl[edge_top], tr[edge_top]
+        tri_groups.append(np.stack([tl_e, tr_e, tr_e + n_c], axis=-1))
+        tri_groups.append(np.stack([tl_e, tr_e + n_c, tl_e + n_c], axis=-1))
+
+    edge_bot = (py == R - 1) | (~patch_mask[np.minimum(R - 1, py + 1), px])
+    if edge_bot.any():
+        br_e, bl_e = br[edge_bot], bl[edge_bot]
+        tri_groups.append(np.stack([br_e, bl_e, bl_e + n_c], axis=-1))
+        tri_groups.append(np.stack([br_e, bl_e + n_c, br_e + n_c], axis=-1))
+
+    edge_right = (px == R - 1) | (~patch_mask[py, np.minimum(R - 1, px + 1)])
+    if edge_right.any():
+        tr_e, br_e = tr[edge_right], br[edge_right]
+        tri_groups.append(np.stack([tr_e, br_e, br_e + n_c], axis=-1))
+        tri_groups.append(np.stack([tr_e, br_e + n_c, tr_e + n_c], axis=-1))
+
+    edge_left = (px == 0) | (~patch_mask[py, np.maximum(0, px - 1)])
+    if edge_left.any():
+        bl_e, tl_e = bl[edge_left], tl[edge_left]
+        tri_groups.append(np.stack([bl_e, tl_e, tl_e + n_c], axis=-1))
+        tri_groups.append(np.stack([bl_e, tl_e + n_c, bl_e + n_c], axis=-1))
+
+    patch_f_np = np.concatenate(tri_groups, axis=0).astype(np.int32)
+    base_v = int(vertices.shape[0])
+    patch_v_t = torch.from_numpy(patch_v_np).to(device=vertices.device, dtype=vertices.dtype)
+    patch_f_t = torch.from_numpy(patch_f_np + base_v).to(device=faces.device, dtype=faces.dtype)
+    return torch.cat([vertices, patch_v_t], dim=0), torch.cat([faces, patch_f_t], dim=0), n_hole_px
+
+
+def _keep_whole_body_components(
+    cm: Any,
+    silhouette_rgba: Optional[Image.Image],
+    is_mv: bool,
+) -> None:
+    """Removes detached floating fragments, keeping a single cohesive body when 2D input is a single object."""
+    from scipy import ndimage, sparse
+
+    v_t, f_t = cm.read()
+    v_np = v_t.detach().cpu().numpy()
+    f_np = f_t.detach().cpu().numpy()
+    n_verts = int(v_np.shape[0])
+    n_faces = int(f_np.shape[0])
+    if n_verts < 4 or n_faces < 4:
+        return
+
+    e0 = f_np[:, 0]
+    e1 = f_np[:, 1]
+    e2 = f_np[:, 2]
+    rows = np.concatenate([e0, e1, e1, e2, e2, e0])
+    cols = np.concatenate([e1, e0, e2, e1, e0, e2])
+    adj = sparse.coo_matrix((np.ones(rows.shape[0], dtype=np.int8), (rows, cols)), shape=(n_verts, n_verts))
+    n_comp, v_labels = sparse.csgraph.connected_components(adj, directed=False)
+    if n_comp <= 1:
+        return
+
+    f_comp = v_labels[f_np[:, 0]]
+    comp_counts = np.bincount(f_comp, minlength=n_comp)
+
+    single_2d = False
+    if not is_mv and silhouette_rgba is not None:
+        a128 = np.array(silhouette_rgba.convert("RGBA").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.uint8)[:, :, 3] >= 160
+        lbl2, n2 = ndimage.label(a128, structure=np.ones((3, 3), dtype=bool))
+        if n2 == 1:
+            single_2d = True
+        elif n2 > 1:
+            cnt2 = np.bincount(lbl2.ravel())
+            cnt2[0] = 0
+            single_2d = (int(cnt2.max()) / max(1, int(a128.sum()))) >= 0.93
+
+    if single_2d:
+        keep_mask = f_comp == int(comp_counts.argmax())
+    else:
+        min_faces = max(100, int(n_faces * 0.025))
+        keep_ids = np.flatnonzero(comp_counts >= min_faces)
+        if keep_ids.size == 0:
+            keep_ids = np.array([int(comp_counts.argmax())])
+        keep_mask = np.isin(f_comp, keep_ids)
+
+    kept_f = f_np[keep_mask]
+    if kept_f.shape[0] == n_faces or kept_f.shape[0] < 4:
+        return
+
+    used_v, inverse = np.unique(kept_f.ravel(), return_inverse=True)
+    new_v = np.ascontiguousarray(v_np[used_v], dtype=np.float32)
+    new_f = np.ascontiguousarray(inverse.reshape(-1, 3), dtype=np.int32)
+    cm.init(torch.from_numpy(new_v).to(v_t.device), torch.from_numpy(new_f).to(f_t.device))
+    cm.unify_face_orientations()
+    print(
+        f"[pixal3d] Whole-body component filter: kept {kept_f.shape[0]}/{n_faces} faces "
+        f"({n_comp} -> {1 if single_2d else int(keep_ids.size)} comps, single_2d={single_2d})",
+        flush=True,
+    )
+
+
 def _solid_to_glb(
     vertices: torch.Tensor,
     faces: torch.Tensor,
@@ -1378,6 +1826,9 @@ def _solid_to_glb(
     remesh: bool = True,
     remesh_band: float = 1.0,
     remesh_project: float = 0.0,
+    silhouette_rgba: Optional[Image.Image] = None,
+    camera_params: Optional[Dict[str, float]] = None,
+    is_mv: bool = False,
 ) -> Any:
     """
     Watertight solid GLB extractor combining:
@@ -1413,6 +1864,19 @@ def _solid_to_glb(
     cm.remove_small_connected_components(2e-3)
     cm.fill_holes(max_hole_perimeter=3e-2)
     vertices, faces = cm.read()
+
+    if remesh and not is_mv and silhouette_rgba is not None and camera_params is not None:
+        try:
+            vertices, faces, welded_px = _weld_residual_silhouette_holes_gpu(
+                vertices, faces, silhouette_rgba, camera_params
+            )
+            if welded_px > 0:
+                print(
+                    f"[pixal3d] Silhouette Level-2 hole welder sealed {welded_px} residual foreground px before CelloCut",
+                    flush=True,
+                )
+        except Exception as weld_exc:
+            print(f"[pixal3d] Notice: Level-2 silhouette welder skipped: {weld_exc}", flush=True)
 
     bvh = cumesh.cuBVH(vertices, faces)
 
@@ -1480,6 +1944,10 @@ def _solid_to_glb(
         cm.fill_holes(max_hole_perimeter=3e-2)
         cm.remove_small_connected_components(1e-3)
         cm.unify_face_orientations()
+        try:
+            _keep_whole_body_components(cm, silhouette_rgba, is_mv=is_mv)
+        except Exception as comp_exc:
+            print(f"[pixal3d] Notice: whole-body component filter skipped: {comp_exc}", flush=True)
     else:
         cm.simplify(decimation_target * 3, verbose=False)
         cm.remove_duplicate_faces()
@@ -1492,6 +1960,10 @@ def _solid_to_glb(
         cm.remove_small_connected_components(1e-5)
         cm.fill_holes(max_hole_perimeter=3e-2)
         cm.unify_face_orientations()
+        try:
+            _keep_whole_body_components(cm, silhouette_rgba, is_mv=is_mv)
+        except Exception as comp_exc:
+            print(f"[pixal3d] Notice: whole-body component filter skipped: {comp_exc}", flush=True)
 
     out_vertices, out_faces, out_uvs, out_vmaps = cm.uv_unwrap(
         compute_charts_kwargs={
@@ -1626,10 +2098,15 @@ def export_glb_file(
     front_hi_rgba: Optional[Image.Image] = None,
     front_camera_params: Optional[Dict[str, float]] = None,
     is_mv: bool = False,
+    silhouette_rgba: Optional[Image.Image] = None,
+    silhouette_camera_params: Optional[Dict[str, float]] = None,
 ) -> int:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+    eff_sil_rgba = silhouette_rgba if silhouette_rgba is not None else front_hi_rgba
+    eff_sil_cam = silhouette_camera_params if silhouette_camera_params is not None else front_camera_params
 
     def _run_to_glb(dec: int, tex: int) -> Any:
         return _solid_to_glb(
@@ -1645,6 +2122,9 @@ def export_glb_file(
             remesh=remesh,
             remesh_band=remesh_band,
             remesh_project=remesh_project,
+            silhouette_rgba=eff_sil_rgba,
+            camera_params=eff_sil_cam,
+            is_mv=is_mv,
         )
 
     try:
@@ -1743,6 +2223,8 @@ def encode_glb_inline(
     front_hi_rgba: Optional[Image.Image] = None,
     front_camera_params: Optional[Dict[str, float]] = None,
     is_mv: bool = False,
+    silhouette_rgba: Optional[Image.Image] = None,
+    silhouette_camera_params: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, int, int, int, int]:
     attempts = [
         (decimation_target, texture_size),
@@ -1770,6 +2252,8 @@ def encode_glb_inline(
             front_hi_rgba=front_hi_rgba,
             front_camera_params=front_camera_params,
             is_mv=is_mv,
+            silhouette_rgba=silhouette_rgba,
+            silhouette_camera_params=silhouette_camera_params,
         )
         with open(glb_path, "rb") as f:
             gz_bytes = gzip.compress(f.read(), compresslevel=6)
@@ -1831,8 +2315,19 @@ def _make_synthetic_warmup_rgba(size: int = 512) -> Image.Image:
     return Image.fromarray(rgba, mode="RGBA")
 
 
+def _preload_moge_model() -> None:
+    global _MOGE_MODEL
+    if _MOGE_MODEL is not None:
+        return
+    from moge.model.v2 import MoGeModel
+
+    moge_pt = os.path.join(MOGE2_LOCAL_DIR, "model.pt")
+    moge_src = moge_pt if os.path.isfile(moge_pt) else MOGE2_MODEL_ID
+    _MOGE_MODEL = MoGeModel.from_pretrained(moge_src).eval()
+
+
 def _warmup_on_boot() -> None:
-    """Preload MoGe-2 and compile/autotune FlexGEMM + Triton kernels before RunPod marks the worker ready."""
+    """Seed FlexGEMM autotune cache + preload MoGe-2 on CPU; skip slow full pipe.run() when baked cache is present."""
     global _BOOT_METRICS
     _BOOT_METRICS["autotune_seeded"] = _AUTOTUNE_SEEDED
     if not torch.cuda.is_available():
@@ -1843,6 +2338,26 @@ def _warmup_on_boot() -> None:
     mesh_list: Any = None
     mesh: Any = None
     try:
+        try:
+            import flex_gemm.utils as _fg_utils
+
+            if os.path.isfile(RUNTIME_AUTOTUNE_CACHE) and hasattr(_fg_utils, "load_autotune_cache"):
+                _fg_utils.load_autotune_cache(RUNTIME_AUTOTUNE_CACHE)
+        except Exception as load_exc:
+            print(f"[pixal3d] Notice: load_autotune_cache skipped: {load_exc}", flush=True)
+
+        _preload_moge_model()
+
+        if _AUTOTUNE_SEEDED and os.environ.get("FORCE_FULL_KERNEL_WARMUP", "0") != "1":
+            _BOOT_METRICS["kernel_warmup_mode"] = "fast_baked_autotune_and_moge2"
+            _BOOT_METRICS["kernel_warmup_sec"] = round(time.time() - t0, 2)
+            print(
+                f"[pixal3d] Fast boot warmup complete in {_BOOT_METRICS['kernel_warmup_sec']}s "
+                f"(autotune_seeded={_AUTOTUNE_SEEDED})",
+                flush=True,
+            )
+            return
+
         from flex_gemm.ops.grid_sample import grid_sample_3d
 
         pipe = get_single_pipeline()
@@ -1901,6 +2416,7 @@ def _warmup_on_boot() -> None:
         except Exception as save_exc:
             print(f"[pixal3d] Notice: boot autotune save skipped: {save_exc}", flush=True)
 
+        _BOOT_METRICS["kernel_warmup_mode"] = "full_pipe_run"
         _BOOT_METRICS["kernel_warmup_sec"] = round(time.time() - t0, 2)
         print(
             f"[pixal3d] Boot kernel + MoGe-2 warmup complete in {_BOOT_METRICS['kernel_warmup_sec']}s (autotune_seeded={_AUTOTUNE_SEEDED})",
@@ -1978,16 +2494,20 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     is_mv = isinstance(views_input, list) and len(views_input) >= 2
 
     workdir = tempfile.mkdtemp(prefix=f"pixal3d_{job_id}_")
+    pipeline: Any = None
     try:
         t_gen = time.time()
         torch.manual_seed(seed)
 
         front_hi_rgba: Optional[Image.Image] = None
         front_camera_params: Optional[Dict[str, float]] = None
+        silhouette_rgba: Optional[Image.Image] = None
+        silhouette_camera_params: Optional[Dict[str, float]] = None
 
         if is_mv:
             rgba_views = [load_input_image(v) for v in views_input[:4]]
             pipeline = get_mv_pipeline()
+            pipeline._silhouette_guard_ctx = None
             if not inp.get("transforms"):
                 rgba_views = _canonicalize_mv_views(rgba_views)
             if bool(inp.get("enhance_front_texture_mv", False)):
@@ -2041,6 +2561,14 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 raw_img = rembg(raw_img)
             img_prep = pipeline.preprocess_image(raw_img)
             camera_params = _estimate_camera_params(img_prep, manual_fov=manual_fov)
+            aligned_512 = _prepare_aligned_hi_rgba(raw_img, target_res=512)
+            silhouette_rgba = aligned_512
+            silhouette_camera_params = camera_params
+            pipeline._silhouette_guard_ctx = (
+                {"alpha_512": np.array(aligned_512)[:, :, 3], "camera_params": camera_params}
+                if aligned_512 is not None
+                else None
+            )
             if bool(inp.get("enhance_front_texture", True)):
                 front_hi_rgba = _prepare_aligned_hi_rgba(raw_img, target_res=2048)
                 front_camera_params = camera_params
@@ -2083,6 +2611,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                         max_num_tokens=max_num_tokens,
                     )
                     mesh = mesh_list[0]
+            finally:
+                pipeline._silhouette_guard_ctx = None
 
         gen_sec = round(time.time() - t_gen, 2)
         t_exp = time.time()
@@ -2103,6 +2633,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 front_hi_rgba=front_hi_rgba,
                 front_camera_params=front_camera_params,
                 is_mv=is_mv,
+                silhouette_rgba=silhouette_rgba,
+                silhouette_camera_params=silhouette_camera_params,
             )
             t_up = time.time()
             try:
@@ -2143,6 +2675,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             front_hi_rgba=front_hi_rgba,
             front_camera_params=front_camera_params,
             is_mv=is_mv,
+            silhouette_rgba=silhouette_rgba,
+            silhouette_camera_params=silhouette_camera_params,
         )
         res_inline: Dict[str, Any] = {
             "glb_gz_base64": glb_gz_b64,
@@ -2164,6 +2698,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             res_inline["device_name"] = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
         return res_inline
     finally:
+        if pipeline is not None:
+            try:
+                pipeline._silhouette_guard_ctx = None
+            except Exception:
+                pass
         try:
             del mesh_list
             del mesh
@@ -2174,7 +2713,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
         try:
-            if "pipeline" in locals() and pipeline is not None:
+            if pipeline is not None:
                 _restore_pipeline_to_gpu(pipeline)
         except Exception:
             pass
