@@ -986,6 +986,40 @@ def _install_safe_decode_patch() -> None:
 
     orig_decode_latent = Pixal3DImageTo3DPipeline.decode_latent
 
+    # Case #146: raw 1536_cascade meshes carry ~10M faces; CuMesh fill_holes() can OOM
+    # inside decode_latent. Wrap Mesh.fill_holes once so an OOM there degrades gracefully
+    # (decimation + hole-filling on the decimated mesh happen later anyway).
+    try:
+        from pixal3d.representations.mesh.base import Mesh as _PixalMesh
+
+        if not getattr(_PixalMesh, "_OOM_SAFE_FILL_HOLES_PATCHED", False):
+            _orig_fill_holes = _PixalMesh.fill_holes
+
+            def _oom_safe_fill_holes(self, *args, **kwargs):
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                try:
+                    return _orig_fill_holes(self, *args, **kwargs)
+                except Exception as exc:
+                    if not _is_cuda_oom(exc):
+                        raise
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    print(
+                        "[pixal3d] Mesh.fill_holes hit CUDA OOM on raw mesh; skipping fill_holes here "
+                        "(decimation + hole-filling on the decimated mesh will still seal holes)",
+                        flush=True,
+                    )
+                    return None
+
+            _PixalMesh.fill_holes = _oom_safe_fill_holes
+            _PixalMesh._OOM_SAFE_FILL_HOLES_PATCHED = True
+            print("[pixal3d] Installed OOM-safe Mesh.fill_holes patch", flush=True)
+    except Exception as exc:
+        print(f"[pixal3d] Mesh.fill_holes OOM patch notice: {exc}", flush=True)
+
     def _safe_decode_latent(self, shape_slat, tex_slat, resolution: int):
         if not getattr(self, "low_vram", False) and torch.cuda.is_available():
             offloaded = []
@@ -3065,6 +3099,16 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 _offload_cond_extractors(pipeline)
                 pipeline._device = torch.device("cuda")
                 torch.cuda.empty_cache()
+                fallback_pipeline_type = pipeline_type
+                fallback_max_tokens = max_num_tokens
+                if pipeline_type == "1536_cascade":
+                    fallback_pipeline_type = "1024_cascade"
+                    fallback_max_tokens = min(max_num_tokens, 32768)
+                print(
+                    f"[pixal3d] CUDA OOM on {pipeline_type}, retrying with low_vram=True "
+                    f"pipeline_type={fallback_pipeline_type} max_num_tokens={fallback_max_tokens}",
+                    flush=True,
+                )
                 with torch.inference_mode():
                     mesh_list, (_, _, grid_res) = pipeline.run_mv(
                         mv_bundle,
@@ -3073,8 +3117,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                         shape_slat_sampler_params=shape_params,
                         tex_slat_sampler_params=tex_params,
                         return_latent=True,
-                        pipeline_type=pipeline_type,
-                        max_num_tokens=max_num_tokens,
+                        pipeline_type=fallback_pipeline_type,
+                        max_num_tokens=fallback_max_tokens,
                     )
                     mesh = mesh_list[0]
         else:
@@ -3122,6 +3166,16 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 _offload_cond_extractors(pipeline)
                 pipeline._device = torch.device("cuda")
                 torch.cuda.empty_cache()
+                fallback_pipeline_type = pipeline_type
+                fallback_max_tokens = max_num_tokens
+                if pipeline_type == "1536_cascade":
+                    fallback_pipeline_type = "1024_cascade"
+                    fallback_max_tokens = min(max_num_tokens, 32768)
+                print(
+                    f"[pixal3d] CUDA OOM on {pipeline_type}, retrying with low_vram=True "
+                    f"pipeline_type={fallback_pipeline_type} max_num_tokens={fallback_max_tokens}",
+                    flush=True,
+                )
                 with torch.inference_mode():
                     mesh_list, (_, _, grid_res) = pipeline.run(
                         img_prep,
@@ -3132,8 +3186,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                         tex_slat_sampler_params=tex_params,
                         preprocess_image=False,
                         return_latent=True,
-                        pipeline_type=pipeline_type,
-                        max_num_tokens=max_num_tokens,
+                        pipeline_type=fallback_pipeline_type,
+                        max_num_tokens=fallback_max_tokens,
                     )
                     mesh = mesh_list[0]
             finally:
