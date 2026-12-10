@@ -2384,7 +2384,7 @@ def _solid_to_glb(
     cm = cumesh.CuMesh()
     cm.init(vertices, faces)
     cm.remove_small_connected_components(2e-3)
-    cm.fill_holes(max_hole_perimeter=3e-2)
+    cm.fill_holes(max_hole_perimeter=8e-2)
     orig_vertices, orig_faces = cm.read()
 
     # Build BVH strictly on real Stage-2 decoded mesh BEFORE any backplate sealing so texture projection

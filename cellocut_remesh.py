@@ -1112,7 +1112,7 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
     return locate
 
 
-def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: float, fill: float):
+def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: float, fill: float, scale: float = 0.0):
     """Label the tets of a Delaunay tetrahedralization of shell sites solid or outside by a min cut.
 
     Returns (tet points, tets, neighbours, solid per tet, outward boundary triangles (M, 3, 3)); the last two on the
@@ -1153,18 +1153,29 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     tet_faces = torch.tensor(_TET_FACES, device=tets.device)
     area = torch.empty((tets.shape[0], 4), dtype=tet_pts.dtype, device=tets.device)
     shell = torch.empty(tets.shape[0], dtype=torch.bool, device=tets.device)
+    d_tet = torch.empty(tets.shape[0], dtype=tet_pts.dtype, device=tets.device)
     for s in range(0, tets.shape[0], _VOXEL_CHUNK):
         chunk = tets[s:s + _VOXEL_CHUNK]
         fv = tet_pts[chunk[:, tet_faces]]                                     # (n, 4, 3, 3)
         area[s:s + _VOXEL_CHUNK] = 0.5 * torch.cross(fv[:, :, 1] - fv[:, :, 0], fv[:, :, 2] - fv[:, :, 0], dim=-1).norm(dim=-1)
-        shell[s:s + _VOXEL_CHUNK] = (_udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[0] < 0.95 * eps).to(tets.device)
-        del chunk, fv
+        d_chunk = _udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[0].to(tets.device, dtype=tet_pts.dtype)
+        d_tet[s:s + _VOXEL_CHUNK] = d_chunk
+        shell[s:s + _VOXEL_CHUNK] = d_chunk < 0.95 * eps
+        del chunk, fv, d_chunk
     hull = outside & ~shell
 
     # shell tets are solid, hull tets outside; the cut runs over face areas, (1 + fill)x higher between
     # two shell or two non-shell tets, so it follows the shell and only crosses open space to close small openings
     j = nbr.clamp(min=0)
-    cap = torch.where(nbr >= 0, area * torch.where(shell[:, None] == shell[j], 1.0 + fill, 1.0), 0.0)
+    # Case #177: seal perforated thin outer clothing/hat shells over narrow inner skull cavities
+    # without webbing external gaps (fingers/mugs/handles where d_tet >> 0.034 * scale).
+    d_lo = max(2.5 * eps, 0.018 * scale) if scale > 0 else (4.0 * eps)
+    d_hi = max(5.0 * eps, 0.034 * scale) if scale > 0 else (7.5 * eps)
+    d_pair = torch.maximum(d_tet[:, None], d_tet[j])
+    ramp = ((d_pair - d_lo) / max(1e-9, d_hi - d_lo)).clamp(0.0, 1.0)
+    eff_fill = 0.35 + (fill - 0.35) * ramp
+    mult = torch.where(shell[:, None] == shell[j], torch.where(shell[:, None], 1.0 + fill, 1.0 + eff_fill), 1.0)
+    cap = torch.where(nbr >= 0, area * mult, 0.0)
     free = ~shell & ~hull
     free_idx = torch.full((tets.shape[0],), -1, dtype=torch.long, device=tets.device)
     free_idx[free] = torch.arange(int(free.sum()), device=tets.device)
@@ -1318,7 +1329,7 @@ def remesh_narrow_band_dc(
         if shell_v.numel() == 0:
             return (vertices.new_empty((0, 3)), faces.new_empty((0, 3)),
                     None if colors is None else colors.new_empty((0, colors.shape[1])))
-        tet_pts, tets, nbr, solid, cut_tri = _solid_partition(shell_v, tri_verts_g, _band_tree, eps, fill)
+        tet_pts, tets, nbr, solid, cut_tri = _solid_partition(shell_v, tri_verts_g, _band_tree, eps, fill, scale=float(scale))
         locate = _tet_locator(tet_pts, tets, nbr)
         del shell_v, tet_pts, tets, nbr
         tick()
