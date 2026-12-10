@@ -2193,7 +2193,10 @@ def _filter_solid_mesh_components(
 
     f_comp = v_labels[f_np[:, 0]]
     comp_counts = np.bincount(f_comp, minlength=n_comp)
-    min_faces = max(250, int(n_faces * 0.015))
+    # Case #158: detached rear wheels on multi-part vehicles (e.g. Toyota Gaia) are
+    # ~0.9-1.2% of faces; the old 1.5% threshold deleted them. 0.2% keeps real
+    # detached parts while still stripping tiny floating artifacts.
+    min_faces = max(250, int(n_faces * 0.002))
     keep_lut = comp_counts >= min_faces
     keep_lut[int(comp_counts.argmax())] = True
     keep_mask = keep_lut[f_comp]
@@ -2427,7 +2430,10 @@ def _solid_to_glb(
                 smooth_iters=2,
                 smooth_lambda=0.45,
                 smooth_mu=-0.47,
-                drop_small_components=0.01,
+                # Case #158: 1.0% dropped detached rear wheels on multi-part
+                # vehicles (Toyota Gaia, ~0.9-1.2% of faces); 0.1% preserves
+                # them while still stripping tiny floating artifacts.
+                drop_small_components=0.001,
                 drop_inverted_components=True,
                 drop_enclosed_components=True,
                 center=center,
