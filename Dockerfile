@@ -129,6 +129,8 @@ RUN mkdir -p /opt/models/torch \
     && TORCH_HOME=/opt/models/torch python3 -c "import torch; m = torch.hub.load('valeoai/NAF', 'naf', pretrained=True, device='cpu', trust_repo=True); print('Baked NAF ok')" \
     && python3 -c "from huggingface_hub import snapshot_download; snapshot_download('camenduru/dinov3-vitl16-pretrain-lvd1689m', local_dir='/opt/models/dinov3'); snapshot_download('Ruicheng/moge-2-vitl', local_dir='/opt/models/moge2')"
 
+RUN python3 -m pip install --no-deps comfy-kitchen==0.2.43
+
 WORKDIR /app
 
 # Node.js v20.18.1 runtime for the GLB post-processing CLI (4K multiview

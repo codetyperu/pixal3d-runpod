@@ -18,8 +18,22 @@ def throw_exception_if_processing_interrupted() -> None:
     return None
 
 
+_KITCHEN_MOD = False
+
+
 def _kitchen_op(name: str, tensor: torch.Tensor):
-    return None
+    global _KITCHEN_MOD
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+        return None
+    if _KITCHEN_MOD is False:
+        try:
+            import comfy_kitchen as _ck
+            _KITCHEN_MOD = _ck
+        except Exception:
+            _KITCHEN_MOD = None
+    if _KITCHEN_MOD is None:
+        return None
+    return getattr(_KITCHEN_MOD, name, None)
 
 
 class _DummyProgressBar:
@@ -32,6 +46,15 @@ class _DummyProgressBar:
 
 
 def _connected_labels(edges: torch.Tensor, n: int) -> torch.Tensor:
+    if edges.numel() > 0:
+        cc_op = _kitchen_op("connected_components", edges)
+        if cc_op is not None:
+            try:
+                res = cc_op(edges.int(), n)
+                if isinstance(res, torch.Tensor) and res.shape[0] == n:
+                    return res.long()
+            except Exception:
+                pass
     label = torch.arange(n, dtype=torch.int32, device=edges.device)
     if edges.numel() == 0:
         return label.long()
@@ -988,7 +1011,13 @@ def _min_cut(nbr: torch.Tensor, cap: torch.Tensor, s_cap: torch.Tensor, t_cap: t
     nbr (N, 4) holds neighbour ids (-1 = none) with symmetric capacities `cap` (N, 4); s_cap / t_cap are per-node terminal capacities."""
     min_cut = _kitchen_op("min_cut", nbr)
     if min_cut is not None:
-        return min_cut(nbr, cap.float(), s_cap.float(), t_cap.float())
+        try:
+            return min_cut(nbr, cap.float(), s_cap.float(), t_cap.float())
+        except Exception:
+            try:
+                return min_cut(nbr.int(), cap.float(), s_cap.float(), t_cap.float())
+            except Exception:
+                pass
     n = nbr.shape[0]
     device = nbr.device
     big = n + 2
@@ -1134,12 +1163,17 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     gen = torch.Generator(device=device).manual_seed(0)
     dv = dv + (torch.rand(dv.shape, generator=gen, device=device, dtype=dv.dtype) * 2 - 1) * (1e-3 * eps)
     delaunay3d = _kitchen_op("delaunay3d", dv)
+    used_cuda_delaunay = False
     if delaunay3d is not None:
-        # tets on the kitchen's bounding-tet corners cover the space outside the points' hull
-        tet_pts, tets, nbr = delaunay3d(dv)
-        tets, nbr = tets.long(), nbr.long()
-        outside = (tets >= dv.shape[0]).any(1)
-    else:
+        try:
+            # tets on the kitchen's bounding-tet corners cover the space outside the points' hull
+            tet_pts, tets, nbr = delaunay3d(dv)
+            tets, nbr = tets.long(), nbr.long()
+            outside = (tets >= dv.shape[0]).any(1)
+            used_cuda_delaunay = True
+        except Exception:
+            used_cuda_delaunay = False
+    if not used_cuda_delaunay:
         dt = scipy.spatial.Delaunay(dv.cpu().double().numpy(), qhull_options="Qbb Qc Qz Q12 Qt Q5")  # Q5: skip the final outer-plane check
         # the float64 tets stay on the CPU unless the device is CUDA: MPS has no float64, other backends vary
         tet_device = device if device.type == "cuda" else torch.device("cpu")

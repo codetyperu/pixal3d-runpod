@@ -72,6 +72,12 @@ from PIL import Image
 import o_voxel
 from pixal3d.pipelines import Pixal3DImageTo3DPipeline, Pixal3DMVImageTo3DPipeline
 
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
+
 MODEL_ID = os.environ.get("PIXAL3D_MODEL_ID", "TencentARC/Pixal3D")
 DINOV3_LOCAL_DIR = os.environ.get("DINOV3_LOCAL_DIR", "/opt/models/dinov3")
 DINOV3_MODEL_ID = os.environ.get("DINOV3_MODEL_ID", "camenduru/dinov3-vitl16-pretrain-lvd1689m")
@@ -3294,10 +3300,14 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 57344))
 
+    views_input = inp.get("views")
+    is_mv = isinstance(views_input, list) and len(views_input) >= 2
+
     steps_default = int(inp.get("steps", 20))
     ss_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
     shape_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.5, "rescale_t": 3.0}
-    tex_steps = min(steps_default, 14) if "steps" in inp else 14
+    default_tex_cap = 10 if is_mv else 14
+    tex_steps = min(steps_default, default_tex_cap) if "steps" in inp else default_tex_cap
     tex_params = {"steps": tex_steps, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
     if isinstance(inp.get("sparse_structure_sampler_params"), dict):
         ss_params.update(inp["sparse_structure_sampler_params"])
@@ -3305,9 +3315,6 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         shape_params.update(inp["shape_slat_sampler_params"])
     if isinstance(inp.get("tex_slat_sampler_params"), dict):
         tex_params.update(inp["tex_slat_sampler_params"])
-
-    views_input = inp.get("views")
-    is_mv = isinstance(views_input, list) and len(views_input) >= 2
 
     workdir = tempfile.mkdtemp(prefix=f"pixal3d_{job_id}_")
     pipeline: Any = None
