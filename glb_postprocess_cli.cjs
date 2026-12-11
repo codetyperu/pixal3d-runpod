@@ -2239,6 +2239,35 @@ function sampleFloatNearest(buf, res, u, v) {
     const y = clamp(Math.floor(v * res), 0, res - 1);
     return buf[y * res + x];
 }
+/**
+ * Cliff-safe bilinear Z-buffer sampler: on smooth continuous slopes (2x2 depth spread <= 0.014,
+ * e.g. steep 3D nose sidewalls, snouts, fenders) returns exact bilinear depth (zero false
+ * self-occlusion); across true overhanging depth cliffs (spread > 0.014, e.g. nostril rim over
+ * cheek, jaw over neck/hair, or silhouette border) returns the foreground minimum so foreground
+ * edges never bleed across depth discontinuities.
+ */
+function sampleZSlopeSafe(zbuf, res, u, v) {
+    const fx = clamp(u * res - 0.5, 0, res - 1);
+    const fy = clamp(v * res - 0.5, 0, res - 1);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(res - 1, x0 + 1);
+    const y1 = Math.min(res - 1, y0 + 1);
+    const z00 = zbuf[y0 * res + x0];
+    const z10 = zbuf[y0 * res + x1];
+    const z01 = zbuf[y1 * res + x0];
+    const z11 = zbuf[y1 * res + x1];
+    const zMin = Math.min(z00, z10, z01, z11);
+    const zMax = Math.max(z00, z10, z01, z11);
+    if (zMax >= 1e8 || zMax - zMin > 0.014) {
+        return { z: zMin, isCliff: true };
+    }
+    const tx = fx - x0;
+    const ty = fy - y0;
+    const zBil = (z00 * (1 - tx) + z10 * tx) * (1 - ty) +
+        (z01 * (1 - tx) + z11 * tx) * ty;
+    return { z: zBil, isCliff: false };
+}
 function sampleRgbBilinear(rgb, res, u, v, outRgb) {
     const fx = clamp(u * res - 0.5, 0, res - 1);
     const fy = clamp(v * res - 0.5, 0, res - 1);
@@ -2434,11 +2463,158 @@ function rasterizeCameraBaseLuma(pos, idx, uv, baseRgba, texW, texH, camIndex, r
     return luma;
 }
 /**
- * Computes a fast 2D similarity registration (scale + translation) between the rasterized mesh
- * silhouette and the photo cutout on 256x256 binary masks, maximizing exact grid IoU
- * (coarse-to-fine). Returns identity when the registration is degenerate or not clearly better.
+ * Rasterizes pure 3D mesh geometry signals into 512x512 camera-frame buffers (completely independent
+ * of baseRgba, so pre-baked or washed-out base textures can never mislead registration):
+ *  - geomShade: wrap-around studio normal shading (bright on ridges/nose/lips, dark in nostrils/sockets/creases)
+ *  - geomEdge: interior 3D normal-curvature + internal depth-step magnitude (eyelids, nostrils, lips, seams, logos)
+ *  - geomGy: signed vertical shading derivative (distinguishes top-of-feature vs bottom-of-feature polarity)
+ * Background pixels store -1 in geomShade/geomEdge and -999 in geomGy.
  */
-function compute2dRegistration(zbuf, rawAlpha, camIndex) {
+function rasterizeCameraGeomSignals(pos, nrm, idx, camIndex, res = BASE_RES) {
+    const nVerts = pos.length / 3;
+    const projX = new Float32Array(nVerts);
+    const projY = new Float32Array(nVerts);
+    const projZ = new Float32Array(nVerts);
+    const camNx = new Float32Array(nVerts);
+    const camNy = new Float32Array(nVerts);
+    const camNz = new Float32Array(nVerts);
+    for (let i = 0; i < nVerts; i++) {
+        const o = i * 3;
+        const mx = -pos[o], my = pos[o + 1], mz = -pos[o + 2];
+        const nx = -nrm[o], ny = nrm[o + 1], nz = -nrm[o + 2];
+        const cx = mapToCamX(camIndex, mx, my, mz);
+        const cz = mapToCamZ(camIndex, mx, my, mz);
+        const depth = Math.max(0.05, CANONICAL_RADIUS - cz);
+        projX[i] = (0.5 + cx / (2 * depth * TAN_HALF)) * res;
+        projY[i] = (0.5 - my / (2 * depth * TAN_HALF)) * res;
+        projZ[i] = depth;
+        camNx[i] = mapToCamX(camIndex, nx, ny, nz);
+        camNy[i] = ny;
+        camNz[i] = mapToCamZ(camIndex, nx, ny, nz);
+    }
+    const total = res * res;
+    const zbuf = new Float32Array(total);
+    zbuf.fill(1e9);
+    const nbuf = new Float32Array(total * 3);
+    for (let t = 0; t + 2 < idx.length; t += 3) {
+        const i0 = idx[t];
+        const i1 = idx[t + 1];
+        const i2 = idx[t + 2];
+        const x0 = projX[i0], y0 = projY[i0], z0 = projZ[i0];
+        const x1 = projX[i1], y1 = projY[i1], z1 = projZ[i1];
+        const x2 = projX[i2], y2 = projY[i2], z2 = projZ[i2];
+        const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (Math.abs(area) < 1e-4)
+            continue;
+        const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+        const maxX = Math.min(res - 1, Math.ceil(Math.max(x0, x1, x2)));
+        const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+        const maxY = Math.min(res - 1, Math.ceil(Math.max(y0, y1, y2)));
+        if (maxX < minX || maxY < minY)
+            continue;
+        const invArea = 1 / area;
+        const nx0 = camNx[i0], ny0 = camNy[i0], nz0 = camNz[i0];
+        const nx1 = camNx[i1], ny1 = camNy[i1], nz1 = camNz[i1];
+        const nx2 = camNx[i2], ny2 = camNy[i2], nz2 = camNz[i2];
+        for (let py = minY; py <= maxY; py++) {
+            const sy = py + 0.5;
+            const rowOff = py * res;
+            for (let px = minX; px <= maxPxHelper(maxX); px++) {
+                const sx = px + 0.5;
+                const w0 = ((x1 - sx) * (y2 - sy) - (y1 - sy) * (x2 - sx)) * invArea;
+                const w1 = ((x2 - sx) * (y0 - sy) - (y2 - sy) * (x0 - sx)) * invArea;
+                const w2 = 1 - w0 - w1;
+                if (w0 < -0.001 || w1 < -0.001 || w2 < -0.001)
+                    continue;
+                const z = w0 * z0 + w1 * z1 + w2 * z2;
+                const p = rowOff + px;
+                if (z >= zbuf[p])
+                    continue;
+                zbuf[p] = z;
+                let inx = w0 * nx0 + w1 * nx1 + w2 * nx2;
+                let iny = w0 * ny0 + w1 * ny1 + w2 * ny2;
+                let inz = w0 * nz0 + w1 * nz1 + w2 * nz2;
+                const nl = Math.hypot(inx, iny, inz) || 1;
+                const po = p * 3;
+                nbuf[po] = inx / nl;
+                nbuf[po + 1] = iny / nl;
+                nbuf[po + 2] = inz / nl;
+            }
+        }
+    }
+    const geomShade = new Float32Array(total);
+    geomShade.fill(-1);
+    const geomEdge = new Float32Array(total);
+    geomEdge.fill(-1);
+    const geomGy = new Float32Array(total);
+    geomGy.fill(-999);
+    // Local 7x7 foreground depth average so wrap-around studio relief shading highlights true 3D
+    // ridges/cavities (nose tip, nostrils, eye sockets, lips, chin, emblems) WITHOUT darkening
+    // smooth left/right cylinder cheeks (prevents horizontal ZNCC pull toward dark hair!).
+    for (let y = 0; y < res; y++) {
+        const row = y * res;
+        for (let x = 0; x < res; x++) {
+            const p = row + x;
+            if (zbuf[p] >= 1e8)
+                continue;
+            let zSum = 0;
+            let zCnt = 0;
+            const y0 = Math.max(0, y - 3), y1 = Math.min(res - 1, y + 3);
+            const x0 = Math.max(0, x - 3), x1 = Math.min(res - 1, x + 3);
+            for (let yy = y0; yy <= y1; yy += 2) {
+                const rr = yy * res;
+                for (let xx = x0; xx <= x1; xx += 2) {
+                    const zv = zbuf[rr + xx];
+                    if (zv < 1e8 && Math.abs(zv - zbuf[p]) < 0.09) {
+                        zSum += zv;
+                        zCnt++;
+                    }
+                }
+            }
+            const zMean = zCnt > 0 ? zSum / zCnt : zbuf[p];
+            // Positive ridge = closer to camera than neighborhood (zbuf[p] < zMean); negative = cavity/nostril/crease.
+            const ridge = clamp((zMean - zbuf[p]) * 26, -0.35, 0.35);
+            const po = p * 3;
+            const ny = nbuf[po + 1];
+            const nz = nbuf[po + 2];
+            geomShade[p] = clamp((0.52 + 0.24 * ny + 0.14 * Math.max(0, nz) + ridge) * 255, 0, 255);
+        }
+    }
+    for (let y = 1; y < res - 1; y++) {
+        const row = y * res;
+        for (let x = 1; x < res - 1; x++) {
+            const p = row + x;
+            if (zbuf[p] >= 1e8)
+                continue;
+            // Interior check (2-neighbor ring inside silhouette) so outer rim does not overpower facial/panel creases.
+            if (zbuf[p - 1] >= 1e8 ||
+                zbuf[p + 1] >= 1e8 ||
+                zbuf[p - res] >= 1e8 ||
+                zbuf[p + res] >= 1e8) {
+                geomEdge[p] = 0;
+                continue;
+            }
+            const l = (p - 1) * 3, r = (p + 1) * 3, u = (p - res) * 3, d = (p + res) * 3;
+            const nGrad = Math.hypot(nbuf[r] - nbuf[l], nbuf[r + 1] - nbuf[l + 1], nbuf[r + 2] - nbuf[l + 2]) +
+                Math.hypot(nbuf[d] - nbuf[u], nbuf[d + 1] - nbuf[u + 1], nbuf[d + 2] - nbuf[u + 2]);
+            const zGrad = Math.min(0.075, Math.hypot(zbuf[p + 1] - zbuf[p - 1], zbuf[p + res] - zbuf[p - res]));
+            geomEdge[p] = Math.min(255, nGrad * 105 + zGrad * 1800);
+            geomGy[p] = geomShade[p + res] - geomShade[p - res];
+        }
+    }
+    return { geomShade, geomEdge, geomGy, z512: zbuf };
+}
+function maxPxHelper(v) {
+    return v;
+}
+/**
+ * Computes a clipping-immune 2D similarity registration (scale + translation) between the rasterized
+ * mesh silhouette and the photo cutout on 256x256 grids. Combines binary silhouette IoU with
+ * unclipped boundary-contour Chamfer agreement and 3D interior normal/depth edge overlap + gentle
+ * scale regularization, so partially clipped extremities (curly hair, antlers, antennae, plumes)
+ * can NEVER squeeze or drag the solid object body off its 1:1 canonical alignment.
+ */
+function compute2dRegistration(zbuf, rawAlpha, photoRgb, geomEdge512, camIndex) {
     const REG_RES = 256;
     const identity = {
         scaleU: 1, scaleV: 1, du: 0, dv: 0,
@@ -2467,13 +2643,19 @@ function compute2dRegistration(zbuf, rawAlpha, camIndex) {
             }
         }
     }
+    const photoLuma256 = new Float32Array(REG_RES * REG_RES);
+    photoLuma256.fill(-1);
     let pMinX = REG_RES, pMaxX = -1, pMinY = REG_RES, pMaxY = -1, pCount = 0;
     for (let gy = 0; gy < REG_RES; gy++) {
         const py = Math.min(PHOTO_RES - 1, Math.floor((gy + 0.5) * pStep));
         for (let gx = 0; gx < REG_RES; gx++) {
             const px = Math.min(PHOTO_RES - 1, Math.floor((gx + 0.5) * pStep));
-            if (rawAlpha[py * PHOTO_RES + px] >= 0.5) {
-                photoMask[gy * REG_RES + gx] = 1;
+            const pi = py * PHOTO_RES + px;
+            if (rawAlpha[pi] >= 0.5) {
+                const idx256 = gy * REG_RES + gx;
+                photoMask[idx256] = 1;
+                const po = pi * 3;
+                photoLuma256[idx256] = 0.299 * photoRgb[po] + 0.587 * photoRgb[po + 1] + 0.114 * photoRgb[po + 2];
                 pCount++;
                 if (gx < pMinX)
                     pMinX = gx;
@@ -2491,24 +2673,90 @@ function compute2dRegistration(zbuf, rawAlpha, camIndex) {
     const pFrac = pCount / total;
     if (mFrac < 0.015 || mFrac > 0.92 || pFrac < 0.015 || pFrac > 0.92)
         return identity;
-    const samplePhoto = (uP, vP) => {
-        if (uP < 0 || uP >= 1 || vP < 0 || vP >= 1)
-            return 0;
-        const x = Math.floor(uP * REG_RES);
-        const y = Math.floor(vP * REG_RES);
-        return photoMask[y * REG_RES + x];
-    };
+    // Build compact list of mesh silhouette boundary pixels + dilated photo boundary proximity field
+    // (1.0 on exact boundary, 0.70 at 1px, 0.30 at 2px) so unclipped solid contours (plinth, shoulders,
+    // face profile, chassis) strongly anchor 1:1 scale even if wispy curls/antlers vanished in 3D.
+    const meshBndCoords = [];
+    const rawPhotoBnd = new Uint8Array(total);
+    for (let y = 1; y < REG_RES - 1; y++) {
+        const r = y * REG_RES;
+        for (let x = 1; x < REG_RES - 1; x++) {
+            const p = r + x;
+            if (meshMask[p] &&
+                (!meshMask[p - 1] || !meshMask[p + 1] || !meshMask[p - REG_RES] || !meshMask[p + REG_RES])) {
+                meshBndCoords.push(p);
+            }
+            if (photoMask[p] &&
+                (!photoMask[p - 1] || !photoMask[p + 1] || !photoMask[p - REG_RES] || !photoMask[p + REG_RES])) {
+                rawPhotoBnd[p] = 1;
+            }
+        }
+    }
+    const photoBndProx = new Float32Array(total);
+    for (let y = 2; y < REG_RES - 2; y++) {
+        const r = y * REG_RES;
+        for (let x = 2; x < REG_RES - 2; x++) {
+            const p = r + x;
+            if (rawPhotoBnd[p]) {
+                photoBndProx[p] = 1.0;
+                continue;
+            }
+            let best = 0;
+            for (let dy = -2; dy <= 2; dy++) {
+                const nr = (y + dy) * REG_RES;
+                for (let dx = -2; dx <= 2; dx++) {
+                    if (!rawPhotoBnd[nr + x + dx])
+                        continue;
+                    const d2 = dx * dx + dy * dy;
+                    const w = d2 <= 2 ? 0.72 : 0.32;
+                    if (w > best)
+                        best = w;
+                }
+            }
+            photoBndProx[p] = best;
+        }
+    }
+    // Interior 3D normal/depth edge hot pixels (downsampled 2x from geomEdge512) vs photo gradient proximity.
+    const meshEdgeCoords = [];
+    for (let y = 2; y < REG_RES - 2; y++) {
+        const gy512 = y * 2;
+        for (let x = 2; x < REG_RES - 2; x++) {
+            const gx512 = x * 2;
+            const e = Math.max(geomEdge512[gy512 * BASE_RES + gx512], geomEdge512[gy512 * BASE_RES + gx512 + 1], geomEdge512[(gy512 + 1) * BASE_RES + gx512]);
+            if (e >= 42)
+                meshEdgeCoords.push(y * REG_RES + x);
+        }
+    }
+    const photoEdgeNorm = new Float32Array(total);
+    for (let y = 1; y < REG_RES - 1; y++) {
+        const r = y * REG_RES;
+        for (let x = 1; x < REG_RES - 1; x++) {
+            const p = r + x;
+            if (photoLuma256[p] < 0 ||
+                photoLuma256[p - 1] < 0 ||
+                photoLuma256[p + 1] < 0 ||
+                photoLuma256[p - REG_RES] < 0 ||
+                photoLuma256[p + REG_RES] < 0) {
+                continue;
+            }
+            const g = Math.hypot(photoLuma256[p + 1] - photoLuma256[p - 1], photoLuma256[p + REG_RES] - photoLuma256[p - REG_RES]);
+            photoEdgeNorm[p] = clamp(g / 42, 0, 1);
+        }
+    }
     const evalIoU = (scaleU, scaleV, cxM, cyM, cxP, cyP, du, dv) => {
         let inter = 0;
         let uni = 0;
         for (let y = 0; y < REG_RES; y++) {
             const vM = (y + 0.5) / REG_RES;
+            const vP = cyP + (vM - cyM) * scaleV + dv;
+            const py = vP >= 0 && vP < 1 ? Math.floor(vP * REG_RES) : -1;
+            const pRow = py >= 0 ? py * REG_RES : -1;
+            const mRow = y * REG_RES;
             for (let x = 0; x < REG_RES; x++) {
                 const uM = (x + 0.5) / REG_RES;
                 const uP = cxP + (uM - cxM) * scaleU + du;
-                const vP = cyP + (vM - cyM) * scaleV + dv;
-                const m = meshMask[y * REG_RES + x];
-                const ph = samplePhoto(uP, vP);
+                const m = meshMask[mRow + x];
+                const ph = pRow >= 0 && uP >= 0 && uP < 1 ? photoMask[pRow + Math.floor(uP * REG_RES)] : 0;
                 if (m && ph)
                     inter++;
                 if (m || ph)
@@ -2517,78 +2765,139 @@ function compute2dRegistration(zbuf, rawAlpha, camIndex) {
         }
         return uni > 0 ? inter / uni : 0;
     };
+    let idBndScore = 0;
+    {
+        let bHit = 0, bCnt = 0;
+        const bStep = meshBndCoords.length > 900 ? 2 : 1;
+        for (let i = 0; i < meshBndCoords.length; i += bStep) {
+            bHit += photoBndProx[meshBndCoords[i]];
+            bCnt++;
+        }
+        idBndScore = bCnt > 0 ? bHit / bCnt : 0;
+    }
+    const evalComposite = (scaleU, scaleV, cxM, cyM, cxP, cyP, du, dv) => {
+        const iou = evalIoU(scaleU, scaleV, cxM, cyM, cxP, cyP, du, dv);
+        let bndHit = 0;
+        const bndStep = meshBndCoords.length > 900 ? 2 : 1;
+        let bndCnt = 0;
+        for (let i = 0; i < meshBndCoords.length; i += bndStep) {
+            const p = meshBndCoords[i];
+            const mx = p % REG_RES;
+            const my = (p - mx) / REG_RES;
+            const uP = cxP + ((mx + 0.5) / REG_RES - cxM) * scaleU + du;
+            const vP = cyP + ((my + 0.5) / REG_RES - cyM) * scaleV + dv;
+            bndCnt++;
+            if (uP >= 0 && uP < 1 && vP >= 0 && vP < 1) {
+                bndHit += photoBndProx[Math.floor(vP * REG_RES) * REG_RES + Math.floor(uP * REG_RES)];
+            }
+        }
+        const bndScore = bndCnt > 0 ? bndHit / bndCnt : 0;
+        // Never allow a scale squeeze (scale != 1) to degrade unclipped boundary contour alignment.
+        if ((Math.abs(scaleU - 1) > 1e-4 || Math.abs(scaleV - 1) > 1e-4) && bndScore < idBndScore - 0.003) {
+            return -1;
+        }
+        let edgeHit = 0;
+        let edgeCnt = 0;
+        const eStep = meshEdgeCoords.length > 900 ? 2 : 1;
+        for (let i = 0; i < meshEdgeCoords.length; i += eStep) {
+            const p = meshEdgeCoords[i];
+            const mx = p % REG_RES;
+            const my = (p - mx) / REG_RES;
+            const uP = cxP + ((mx + 0.5) / REG_RES - cxM) * scaleU + du;
+            const vP = cyP + ((my + 0.5) / REG_RES - cyM) * scaleV + dv;
+            edgeCnt++;
+            if (uP >= 0 && uP < 1 && vP >= 0 && vP < 1) {
+                edgeHit += photoEdgeNorm[Math.floor(vP * REG_RES) * REG_RES + Math.floor(uP * REG_RES)];
+            }
+        }
+        const edgeScore = edgeCnt >= 24 ? edgeHit / edgeCnt : 0;
+        // Canonical-scale prior stops asymmetric one-sided hair/antler clipping from squeezing scale > 1.
+        const scalePenalty = 0.14 * (Math.abs(scaleU - 1) + Math.abs(scaleV - 1));
+        return 0.52 * iou + 0.36 * bndScore + 0.12 * edgeScore - scalePenalty;
+    };
     const idIoU = evalIoU(1, 1, 0.5, 0.5, 0.5, 0.5, 0, 0);
-    const cxM = (mMinX + mMaxX + 1) / (2 * REG_RES);
-    const cyM = (mMinY + mMaxY + 1) / (2 * REG_RES);
-    const cxP = (pMinX + pMaxX + 1) / (2 * REG_RES);
-    const cyP = (pMinY + pMaxY + 1) / (2 * REG_RES);
-    const baseScaleU = clamp((pMaxX - pMinX + 1) / (mMaxX - mMinX + 1), 0.90, 1.10);
-    const baseScaleV = clamp((pMaxY - pMinY + 1) / (mMaxY - mMinY + 1), 0.90, 1.10);
-    let bestScaleU = baseScaleU;
-    let bestScaleV = baseScaleV;
-    let bestDu = 0;
-    let bestDv = 0;
-    let bestIoU = evalIoU(baseScaleU, baseScaleV, cxM, cyM, cxP, cyP, 0, 0);
-    // Coarse translation search at base scale.
-    for (let dv = -0.032; dv <= 0.032 + 1e-9; dv += 0.008) {
-        for (let du = -0.032; du <= 0.032 + 1e-9; du += 0.008) {
-            const iou = evalIoU(baseScaleU, baseScaleV, cxM, cyM, cxP, cyP, du, dv);
-            if (iou > bestIoU) {
-                bestIoU = iou;
-                bestDu = du;
-                bestDv = dv;
-                bestScaleU = baseScaleU;
-                bestScaleV = baseScaleV;
+    const idScore = evalComposite(1, 1, 0.5, 0.5, 0.5, 0.5, 0, 0);
+    const bboxCxM = (mMinX + mMaxX + 1) / (2 * REG_RES);
+    const bboxCyM = (mMinY + mMaxY + 1) / (2 * REG_RES);
+    const bboxCxP = (pMinX + pMaxX + 1) / (2 * REG_RES);
+    const bboxCyP = (pMinY + pMaxY + 1) / (2 * REG_RES);
+    const bboxScaleU = clamp((pMaxX - pMinX + 1) / Math.max(1, mMaxX - mMinX + 1), 0.91, 1.09);
+    const bboxScaleV = clamp((pMaxY - pMinY + 1) / Math.max(1, mMaxY - mMinY + 1), 0.91, 1.09);
+    // Evaluate BOTH canonical center (immune to one-sided top/side hair clipping!) AND bbox center.
+    let bestCxM = 0.5, bestCyM = 0.5, bestCxP = 0.5, bestCyP = 0.5;
+    let bestScaleU = 1, bestScaleV = 1, bestDu = 0, bestDv = 0;
+    let bestScore = idScore;
+    const anchors = [
+        [0.5, 0.5, 0.5, 0.5, 1.0, 1.0],
+        [bboxCxM, bboxCyM, bboxCxP, bboxCyP, bboxScaleU, bboxScaleV],
+    ];
+    for (const [acxM, acyM, acxP, acyP, asU, asV] of anchors) {
+        for (let dv = -0.032; dv <= 0.032 + 1e-9; dv += 0.008) {
+            for (let du = -0.032; du <= 0.032 + 1e-9; du += 0.008) {
+                const s = evalComposite(asU, asV, acxM, acyM, acxP, acyP, du, dv);
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestCxM = acxM;
+                    bestCyM = acyM;
+                    bestCxP = acxP;
+                    bestCyP = acyP;
+                    bestScaleU = asU;
+                    bestScaleV = asV;
+                    bestDu = du;
+                    bestDv = dv;
+                }
             }
         }
     }
-    // Scale refinement around the best translation.
-    for (const dsV of [-0.015, 0, 0.015]) {
-        for (const dsU of [-0.015, 0, 0.015]) {
-            const sU = clamp(baseScaleU + dsU, 0.90, 1.10);
-            const sV = clamp(baseScaleV + dsV, 0.90, 1.10);
-            const iou = evalIoU(sU, sV, cxM, cyM, cxP, cyP, bestDu, bestDv);
-            if (iou > bestIoU) {
-                bestIoU = iou;
+    // Scale refinement across both unit scale and current best scale.
+    const candU = [1.0, clamp(bestScaleU - 0.02, 0.91, 1.09), clamp(bestScaleU - 0.01, 0.91, 1.09), bestScaleU, clamp(bestScaleU + 0.01, 0.91, 1.09), clamp(bestScaleU + 0.02, 0.91, 1.09)];
+    const candV = [1.0, clamp(bestScaleV - 0.02, 0.91, 1.09), clamp(bestScaleV - 0.01, 0.91, 1.09), bestScaleV, clamp(bestScaleV + 0.01, 0.91, 1.09), clamp(bestScaleV + 0.02, 0.91, 1.09)];
+    for (const sV of candV) {
+        for (const sU of candU) {
+            const s = evalComposite(sU, sV, bestCxM, bestCyM, bestCxP, bestCyP, bestDu, bestDv);
+            if (s > bestScore) {
+                bestScore = s;
                 bestScaleU = sU;
                 bestScaleV = sV;
             }
         }
     }
     // Fine translation search around the best (scale, translation).
-    for (let dv = bestDv - 0.008; dv <= bestDv + 0.008 + 1e-9; dv += 0.002) {
-        for (let du = bestDu - 0.008; du <= bestDu + 0.008 + 1e-9; du += 0.002) {
+    for (let dv = bestDv - 0.010; dv <= bestDv + 0.010 + 1e-9; dv += 0.002) {
+        for (let du = bestDu - 0.010; du <= bestDu + 0.010 + 1e-9; du += 0.002) {
             const duC = clamp(du, -0.06, 0.06);
             const dvC = clamp(dv, -0.06, 0.06);
-            const iou = evalIoU(bestScaleU, bestScaleV, cxM, cyM, cxP, cyP, duC, dvC);
-            if (iou > bestIoU) {
-                bestIoU = iou;
+            const s = evalComposite(bestScaleU, bestScaleV, bestCxM, bestCyM, bestCxP, bestCyP, duC, dvC);
+            if (s > bestScore) {
+                bestScore = s;
                 bestDu = duC;
                 bestDv = dvC;
             }
         }
     }
-    if (bestIoU >= 0.60 && bestIoU >= idIoU + 0.0005) {
+    const bestIoU = evalIoU(bestScaleU, bestScaleV, bestCxM, bestCyM, bestCxP, bestCyP, bestDu, bestDv);
+    if (bestIoU >= 0.60 && bestScore >= idScore + 0.0012) {
         console.log('[mv-tex-4k] cam' + camIndex + ' reg: scaleU=' + bestScaleU.toFixed(4) +
             ' scaleV=' + bestScaleV.toFixed(4) +
             ' du=' + bestDu.toFixed(4) + ' dv=' + bestDv.toFixed(4) +
-            ' cxM=' + cxM.toFixed(4) + ' cyM=' + cyM.toFixed(4) +
-            ' cxP=' + cxP.toFixed(4) + ' cyP=' + cyP.toFixed(4) +
+            ' cxM=' + bestCxM.toFixed(4) + ' cyM=' + bestCyM.toFixed(4) +
+            ' cxP=' + bestCxP.toFixed(4) + ' cyP=' + bestCyP.toFixed(4) +
             ' iou=' + bestIoU.toFixed(4) + ' idIoU=' + idIoU.toFixed(4));
         return {
             scaleU: bestScaleU, scaleV: bestScaleV, du: bestDu, dv: bestDv,
-            cxM, cyM, cxP, cyP,
+            cxM: bestCxM, cyM: bestCyM, cxP: bestCxP, cyP: bestCyP,
         };
     }
     return identity;
 }
 /**
- * Local content registration on 512x512: for each of the 16x16 grid nodes searches a pixel shift
- * (coarse-to-fine, parabolic subpixel) maximizing a combined ZNCC of luminance + gradient magnitude
- * between the rasterized base texture and the globally registered photo, then diffuses confident
- * node shifts over the grid. Returns mesh-frame UV offsets (clamped to +/-0.024).
+ * Local 3D-geometry + content registration on 512x512: for each of the 16x16 grid nodes searches
+ * a pixel shift ([-16..+16] coarse-to-fine, parabolic subpixel, +/-64px at 2048) maximizing a
+ * combined ZNCC of pure 3D mesh normal/curvature signals (geomShade + geomEdge + signed geomGy)
+ * and base texture signals against the globally registered photo, with gentle quadratic displacement
+ * regularization and 6-pass anchored diffusion. Returns mesh-frame UV offsets (clamped to +/-0.030).
  */
-function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, camIndex) {
+function computeLocalContentRegistration(baseLuma512, geomShade512, geomEdge512, geomGy512, z512, photoRgb, rawAlpha, reg, camIndex) {
     const RES = BASE_RES; // 512
     const GRID = 16;
     const HALF = 24; // 48x48 window radius
@@ -2621,7 +2930,7 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
             }
         }
     }
-    // Normalized gradient magnitude (Sobel) for both images; background (-1) yields 0.
+    // Normalized gradient magnitude (Sobel) + signed vertical derivative; background (-1) yields 0 / -999.
     const gradMag = (src) => {
         const g = new Float32Array(RES * RES);
         for (let y = 1; y < RES - 1; y++) {
@@ -2643,8 +2952,21 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
     };
     const baseGrad = gradMag(baseLuma512);
     const photoGrad = gradMag(photoLuma);
-    // ZNCC over a window with the photo sampled at integer shift (dx, dy) in 512-frame pixels.
-    const znccScore = (cx, cy, dx, dy, baseArr, phArr) => {
+    const photoGy = new Float32Array(RES * RES);
+    photoGy.fill(-999);
+    for (let y = 1; y < RES - 1; y++) {
+        const row = y * RES;
+        for (let x = 1; x < RES - 1; x++) {
+            const p = row + x;
+            if (photoLuma[p] >= 0 && photoLuma[p - RES] >= 0 && photoLuma[p + RES] >= 0) {
+                photoGy[p] = photoLuma[p + RES] - photoLuma[p - RES];
+            }
+        }
+    }
+    // Depth-bilateral ZNCC over a window: only correlates pixels on the SAME 3D depth layer
+    // (|z512[bp] - zRef| <= 0.042) so background hair behind a cheek or torso behind an arm never
+    // drags foreground surface registration across an internal depth cliff.
+    const znccScore = (cx, cy, dx, dy, zRef, baseArr, phArr, minValid = 0) => {
         let n = 0;
         let sb = 0, sp = 0, sbp = 0, sbb = 0, spp = 0;
         for (let wy = -HALF; wy <= HALF; wy++) {
@@ -2667,8 +2989,12 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
                 const pp = pRow + pxx;
                 if (baseLuma512[bp] < 0 || photoLuma[pp] < 0)
                     continue;
+                if (Math.abs(z512[bp] - zRef) > 0.042)
+                    continue;
                 const bv = baseArr[bp];
                 const pv = phArr[pp];
+                if (bv < minValid || pv < minValid)
+                    continue;
                 n++;
                 sb += bv;
                 sp += pv;
@@ -2677,7 +3003,7 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
                 spp += pv * pv;
             }
         }
-        if (n < 300)
+        if (n < 220)
             return -1;
         const inv = 1 / n;
         const mb = sb * inv;
@@ -2688,12 +3014,35 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
         const denom = Math.sqrt(Math.max(1e-9, vb) * Math.max(1e-9, vp));
         return denom > 0 ? clamp(cv / denom, -1, 1) : -1;
     };
-    const combinedScore = (cx, cy, dx, dy) => {
-        const zl = znccScore(cx, cy, dx, dy, baseLuma512, photoLuma);
-        const zg = znccScore(cx, cy, dx, dy, baseGrad, photoGrad);
-        if (zl < -0.5 || zg < -0.5)
+    const evalNodeScore = (cx, cy, dx, dy, zRef, wGeom) => {
+        let baseS = -1;
+        if (wGeom < 0.99) {
+            const zl = znccScore(cx, cy, dx, dy, zRef, baseLuma512, photoLuma, 0);
+            const zg = znccScore(cx, cy, dx, dy, zRef, baseGrad, photoGrad, 0);
+            if (zl >= -0.5 && zg >= -0.5)
+                baseS = 0.50 * zl + 0.50 * zg;
+        }
+        let geomS = -1;
+        if (wGeom > 0.01) {
+            const zs = znccScore(cx, cy, dx, dy, zRef, geomShade512, photoLuma, 0);
+            const ze = znccScore(cx, cy, dx, dy, zRef, geomEdge512, photoGrad, 0);
+            const zy = znccScore(cx, cy, dx, dy, zRef, geomGy512, photoGy, -900);
+            if (zs >= -0.5 && ze >= -0.5) {
+                geomS = zy >= -0.5 ? 0.38 * zs + 0.34 * ze + 0.28 * zy : 0.52 * zs + 0.48 * ze;
+            }
+        }
+        let raw;
+        if (baseS < -0.5 && geomS < -0.5)
             return -1;
-        return 0.50 * zl + 0.50 * zg;
+        if (geomS < -0.5)
+            raw = baseS;
+        else if (baseS < -0.5)
+            raw = geomS;
+        else
+            raw = (1 - wGeom) * baseS + wGeom * geomS;
+        // Gentle anisotropic elastic prior: horizontal shift penalized stronger than vertical proportion alignment.
+        const prior = 0.022 * ((dx * dx) / 36) + 0.014 * ((dy * dy) / 256);
+        return raw - prior;
     };
     const duGrid = new Float32Array(GRID * GRID);
     const dvGrid = new Float32Array(GRID * GRID);
@@ -2725,8 +3074,31 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
             }
             if (winN === 0 || cover / winN < 0.30)
                 continue;
-            // Texturefulness check on the base window (skip flat jacket areas).
-            let sum = 0, sum2 = 0, cnt = 0;
+            // Reference depth of the foreground surface layer at or nearest to the node center (cx, cy).
+            let zRef = z512[cy * RES + cx];
+            if (zRef >= 1e8) {
+                let bestD2 = 1e9;
+                for (let wy = -8; wy <= 8; wy += 2) {
+                    const by = cy + wy;
+                    if (by < 0 || by >= RES)
+                        continue;
+                    for (let wx = -8; wx <= 8; wx += 2) {
+                        const bx = cx + wx;
+                        if (bx < 0 || bx >= RES)
+                            continue;
+                        const zv = z512[by * RES + bx];
+                        const d2 = wx * wx + wy * wy;
+                        if (zv < 1e8 && d2 < bestD2) {
+                            bestD2 = d2;
+                            zRef = zv;
+                        }
+                    }
+                }
+            }
+            if (zRef >= 1e8)
+                continue;
+            // Measure both base texture contrast and 3D surface normal shading curvature on the zRef layer.
+            let sum = 0, sum2 = 0, gSum = 0, gSum2 = 0, cnt = 0;
             for (let wy = -HALF; wy <= HALF; wy++) {
                 const by = cy + wy;
                 if (by < 0 || by >= RES)
@@ -2735,25 +3107,40 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
                     const bx = cx + wx;
                     if (bx < 0 || bx >= RES)
                         continue;
-                    const v = baseLuma512[by * RES + bx];
-                    if (v < 0)
+                    const p = by * RES + bx;
+                    if (Math.abs(z512[p] - zRef) > 0.042)
+                        continue;
+                    const v = baseLuma512[p];
+                    const gv = geomShade512[p];
+                    if (v < 0 || gv < 0)
                         continue;
                     sum += v;
                     sum2 += v * v;
+                    gSum += gv;
+                    gSum2 += gv * gv;
                     cnt++;
                 }
             }
-            if (cnt < 400)
+            if (cnt < 260)
                 continue;
             const mean = sum / cnt;
             const std = Math.sqrt(Math.max(0, sum2 / cnt - mean * mean));
-            if (std < 7.0)
+            const gMean = gSum / cnt;
+            const gStd = Math.sqrt(Math.max(0, gSum2 / cnt - gMean * gMean));
+            if (std < 6.5 && gStd < 5.0)
                 continue;
-            // Coarse search: dx, dy in [-8..+8] step 2 (±32px at 2048px — safe & plenty for local head/collar alignment).
+            // On cam0, baseRgba may already hold an unaligned front projection from GPU; weight pure 3D
+            // mesh geometry primarily whenever real 3D normal relief exists (face, snout, emblem, fenders).
+            const geomRichness = smoothstep(4.2, 12.5, gStd);
+            const wGeom = camIndex === 0 ? 0.86 * geomRichness : 0.52 * geomRichness;
+            // Coarse search: full vertical reach [-16..+16] (+/-64px at 2048px) for cross-view proportion
+            // drift, while bounding horizontal reach to [-6..+6] (+/-24px; side views already have
+            // uShiftByRow) so dark hair beside a cheek/jaw can never pull sideways onto skin.
+            const maxDxSearch = 6;
             let bestDx = 0, bestDy = 0, bestScore = -1;
-            for (let dy = -8; dy <= 8; dy += 2) {
-                for (let dx = -8; dx <= 8; dx += 2) {
-                    const s = combinedScore(cx, cy, dx, dy);
+            for (let dy = -16; dy <= 16; dy += 2) {
+                for (let dx = -maxDxSearch; dx <= maxDxSearch; dx += 2) {
+                    const s = evalNodeScore(cx, cy, dx, dy, zRef, wGeom);
                     if (s > bestScore) {
                         bestScore = s;
                         bestDx = dx;
@@ -2761,11 +3148,11 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
                     }
                 }
             }
-            const zeroScore = combinedScore(cx, cy, 0, 0);
+            const zeroScore = evalNodeScore(cx, cy, 0, 0, zRef, wGeom);
             // Fine search: [-2..+2] step 1 around the coarse best.
             for (let dy = bestDy - 2; dy <= bestDy + 2; dy++) {
-                for (let dx = bestDx - 2; dx <= bestDx + 2; dx++) {
-                    const s = combinedScore(cx, cy, dx, dy);
+                for (let dx = Math.max(-maxDxSearch - 1, bestDx - 2); dx <= Math.min(maxDxSearch + 1, bestDx + 2); dx++) {
+                    const s = evalNodeScore(cx, cy, dx, dy, zRef, wGeom);
                     if (s > bestScore) {
                         bestScore = s;
                         bestDx = dx;
@@ -2776,23 +3163,25 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
             // Parabolic subpixel interpolation around the fine best.
             let subDx = bestDx;
             let subDy = bestDy;
-            const sL = combinedScore(cx, cy, bestDx - 1, bestDy);
-            const sR = combinedScore(cx, cy, bestDx + 1, bestDy);
+            const sL = evalNodeScore(cx, cy, bestDx - 1, bestDy, zRef, wGeom);
+            const sR = evalNodeScore(cx, cy, bestDx + 1, bestDy, zRef, wGeom);
             if (sL > -0.5 && sR > -0.5) {
                 const den = sL - 2 * bestScore + sR;
                 if (den < -1e-6)
                     subDx = bestDx + clamp(0.5 * (sL - sR) / den, -1, 1);
             }
-            const sU = combinedScore(cx, cy, bestDx, bestDy - 1);
-            const sD = combinedScore(cx, cy, bestDx, bestDy + 1);
+            const sU = evalNodeScore(cx, cy, bestDx, bestDy - 1, zRef, wGeom);
+            const sD = evalNodeScore(cx, cy, bestDx, bestDy + 1, zRef, wGeom);
             if (sU > -0.5 && sD > -0.5) {
                 const den = sU - 2 * bestScore + sD;
                 if (den < -1e-6)
                     subDy = bestDy + clamp(0.5 * (sU - sD) / den, -1, 1);
             }
-            if (bestScore < 0.45 || zeroScore < -0.5 || bestScore < zeroScore + 0.035)
+            const minPeak = wGeom >= 0.55 ? 0.24 : 0.42;
+            const minGain = wGeom >= 0.55 ? 0.022 : 0.032;
+            if (bestScore < minPeak || zeroScore < -0.5 || bestScore < zeroScore + minGain)
                 continue;
-            const conf = clamp((bestScore - zeroScore) * 4, 0, 1);
+            const conf = clamp((bestScore - zeroScore) * (wGeom >= 0.55 ? 5.5 : 4.0), 0, 1);
             duGrid[node] = subDx / RES;
             dvGrid[node] = subDy / RES;
             confGrid[node] = conf;
@@ -2805,13 +3194,14 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
                 maxDvPx = dvPx;
         }
     }
-    // Anchored weighted diffusion: propagate confident node shifts smoothly to neighbors
-    // without diluting confident anchors (e.g. head/face nodes surrounded by flat jacket).
-    const CLAMP = 0.016;
+    // Anchored weighted diffusion (6 passes): propagate confident node shifts smoothly across
+    // cheeks, forehead, jaw, and torso without diluting confident 3D feature anchors.
+    const CLAMP_U = 0.010;
+    const CLAMP_V = 0.030;
     const rawDu = new Float32Array(duGrid);
     const rawDv = new Float32Array(dvGrid);
     const rawConf = new Float32Array(confGrid);
-    for (let pass = 0; pass < 4; pass++) {
+    for (let pass = 0; pass < 6; pass++) {
         const ndu = new Float32Array(duGrid);
         const ndv = new Float32Array(dvGrid);
         const nconf = new Float32Array(confGrid);
@@ -2841,17 +3231,15 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
                     }
                 }
                 if (rawConf[node] > 1e-4) {
-                    // Keep confident anchor strongly pinned while gently smoothing with confident neighbors
-                    const anchorW = rawConf[node] * 4.0;
+                    const anchorW = rawConf[node] * 3.6;
                     ndu[node] = (duAcc + anchorW * rawDu[node]) / (wSum + anchorW);
                     ndv[node] = (dvAcc + anchorW * rawDv[node]) / (wSum + anchorW);
                     nconf[node] = rawConf[node];
                 }
                 else if (wSum > 1e-4) {
-                    // Propagate to unanchored neighbor with gentle distance decay
-                    ndu[node] = (duAcc / wSum) * 0.85;
-                    ndv[node] = (dvAcc / wSum) * 0.85;
-                    nconf[node] = maxNeighborConf * 0.55;
+                    ndu[node] = (duAcc / wSum) * 0.88;
+                    ndv[node] = (dvAcc / wSum) * 0.88;
+                    nconf[node] = maxNeighborConf * 0.60;
                 }
             }
         }
@@ -2860,14 +3248,98 @@ function computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, c
         confGrid.set(nconf);
     }
     for (let i = 0; i < duGrid.length; i++) {
-        duGrid[i] = clamp(duGrid[i], -CLAMP, CLAMP);
-        dvGrid[i] = clamp(dvGrid[i], -CLAMP, CLAMP);
+        duGrid[i] = clamp(duGrid[i], -CLAMP_U, CLAMP_U);
+        dvGrid[i] = clamp(dvGrid[i], -CLAMP_V, CLAMP_V);
     }
     console.log('[mv-tex-4k] cam' + camIndex + ' localReg: active=' + activeNodes + '/256' +
         ' maxDu=' + maxDuPx.toFixed(1) + 'px maxDv=' + maxDvPx.toFixed(1) + 'px');
     return { duGrid, dvGrid };
 }
-async function prepareViewData(viewBuf, camIndex, pos, idx, uv, baseRgba, texW, texH) {
+/**
+ * Strips residual peripheral cool-slate studio backdrop pockets (#D4DCE6 / #B8C2CE) trapped inside
+ * thin outer hair/branch/spoke loops before RGB edge decontamination so dark filaments never get
+ * light grey-blue backdrop streaks bled or projected onto 3D surfaces.
+ */
+function stripResidualStudioBackdropWebs(photoRgb, rawAlpha) {
+    const W = PHOTO_RES;
+    const H = PHOTO_RES;
+    const total = W * H;
+    // Detect peripheral pockets within 36px of transparent background where pixels match the
+    // desaturated cool-slate turnaround backdrop (#D4DCE6..#96A2B2: b >= g >= r, b - r in [8..28], sat <= 30)
+    // AND sit adjacent to much darker high-contrast filaments (luma <= 95).
+    const isCoolWebCand = new Uint8Array(total);
+    const isDarkFilament = new Uint8Array(total);
+    for (let p = 0; p < total; p++) {
+        if (rawAlpha[p] < 0.05)
+            continue;
+        const o = p * 3;
+        const r = photoRgb[o], g = photoRgb[o + 1], b = photoRgb[o + 2];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (luma <= 95 && rawAlpha[p] >= 0.45) {
+            isDarkFilament[p] = 1;
+            continue;
+        }
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const br = b - r;
+        if (sat <= 30 && br >= 8 && br <= 30 && b >= g && g >= r - 2 && luma >= 125 && luma <= 232) {
+            isCoolWebCand[p] = 1;
+        }
+    }
+    const visited = new Uint8Array(total);
+    const q = new Int32Array(total);
+    const comp = [];
+    const maxPocketPx = Math.round(total * 0.015); // <= 1.5% of canvas (never touches grey bodies/plinths)
+    for (let start = 0; start < total; start++) {
+        if (!isCoolWebCand[start] || visited[start])
+            continue;
+        comp.length = 0;
+        let head = 0, tail = 0;
+        visited[start] = 1;
+        q[tail++] = start;
+        let touchesAir = 0;
+        let touchesDark = 0;
+        let perim = 0;
+        while (head < tail) {
+            const cur = q[head++];
+            comp.push(cur);
+            const x = cur % W;
+            const y = (cur - x) / W;
+            const nbs = [
+                x > 0 ? cur - 1 : -1,
+                x + 1 < W ? cur + 1 : -1,
+                y > 0 ? cur - W : -1,
+                y + 1 < H ? cur + W : -1,
+            ];
+            for (const np of nbs) {
+                if (np < 0)
+                    continue;
+                if (isCoolWebCand[np]) {
+                    if (!visited[np]) {
+                        visited[np] = 1;
+                        q[tail++] = np;
+                    }
+                }
+                else {
+                    perim++;
+                    if (rawAlpha[np] < 0.20)
+                        touchesAir++;
+                    else if (isDarkFilament[np])
+                        touchesDark++;
+                }
+            }
+        }
+        if (comp.length > 0 &&
+            comp.length <= maxPocketPx &&
+            perim > 0 &&
+            touchesDark >= Math.max(4, Math.floor(perim * 0.32)) &&
+            (touchesAir >= 2 || (touchesDark / perim >= 0.68 && comp.length <= Math.round(total * 0.005)))) {
+            for (const cp of comp) {
+                rawAlpha[cp] = 0;
+            }
+        }
+    }
+}
+async function prepareViewData(viewBuf, camIndex, pos, nrm, idx, uv, baseRgba, texW, texH) {
     const rawRgba = await (0, sharp_1.default)(viewBuf, { failOn: 'none' })
         .rotate()
         .resize(PHOTO_RES, PHOTO_RES, { fit: 'fill', kernel: sharp_1.default.kernel.lanczos3 })
@@ -2883,6 +3355,7 @@ async function prepareViewData(viewBuf, camIndex, pos, idx, uv, baseRgba, texW, 
         photoRgb[d + 2] = rawRgba[s + 2];
         rawAlpha[i] = rawRgba[s + 3] / 255.0;
     }
+    stripResidualStudioBackdropWebs(photoRgb, rawAlpha);
     // Decontaminate boundary cutout pixels (6 passes outward propagation from solid interior)
     let solid = new Uint8Array(pTotal);
     for (let i = 0; i < pTotal; i++) {
@@ -2949,10 +3422,11 @@ async function prepareViewData(viewBuf, camIndex, pos, idx, uv, baseRgba, texW, 
     let erodedAlpha = separableMinMax(rawAlpha, PHOTO_RES, PHOTO_RES, erodeR, false);
     erodedAlpha = separableBoxBlur(erodedAlpha, PHOTO_RES, PHOTO_RES, blurR);
     const zbuf = rasterizeCameraZBuffer(pos, idx, camIndex);
-    const reg = compute2dRegistration(zbuf, rawAlpha, camIndex);
+    const geomSig = rasterizeCameraGeomSignals(pos, nrm, idx, camIndex);
+    const reg = compute2dRegistration(zbuf, rawAlpha, photoRgb, geomSig.geomEdge, camIndex);
     const baseLuma512 = rasterizeCameraBaseLuma(pos, idx, uv, baseRgba, texW, texH, camIndex);
-    const localReg = computeLocalContentRegistration(baseLuma512, photoRgb, rawAlpha, reg, camIndex);
-    // Keep per-row U shift strictly on side profiles (90°/270°); front/back use 2D similarity reg only so hair/shoulders never drift.
+    const localReg = computeLocalContentRegistration(baseLuma512, geomSig.geomShade, geomSig.geomEdge, geomSig.geomGy, geomSig.z512, photoRgb, rawAlpha, reg, camIndex);
+    // Keep per-row U shift strictly on side profiles (90°/270°); front/back use 2D similarity + 3D-guided local reg.
     const uShiftByRow = isSide ? computeSideRowShiftU(zbuf, rawAlpha, reg) : new Float32Array(ZBUF_RES);
     const zMinNear = separableMinMax(zbuf, ZBUF_RES, ZBUF_RES, 1, false);
     let zMinWide;
@@ -2983,6 +3457,7 @@ async function prepareViewData(viewBuf, camIndex, pos, idx, uv, baseRgba, texW, 
         photoLowRgb,
         erodedAlpha,
         uShiftByRow,
+        zbuf,
         zMinNear,
         zMinWide,
         zMaxInternal,
@@ -3306,7 +3781,7 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             cnx = -pnx;
             cnz = -pnz;
         }
-        const cosMin = camIdx === 0 ? 0.12 : 0.20;
+        const cosMin = camIdx === 0 ? 0.14 : 0.20;
         const pDepth = Math.max(0.05, CANONICAL_RADIUS - cz);
         const rayLen = Math.hypot(cx, pmy, pDepth) || 1;
         const cosTheta = (-cx * cnx - pmy * pny + pDepth * cnz) / rayLen;
@@ -3316,13 +3791,33 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
         const pv = 0.5 - pmy / (2 * pDepth * TAN_HALF);
         if (pu <= 0.002 || pu >= 0.998 || pv <= 0.002 || pv >= 0.998)
             continue;
+        // Cliff-safe slope-compensated visibility (#266): smooth continuous slopes (nose sidewalls)
+        // get exact bilinear Z with zero chalk-white dropout, while overhanging depth cliffs (nostril
+        // wing over cheek, jaw over hair/neck) get strict zMinNear occlusion so dark shadows/hair
+        // never bleed onto background skin.
+        const zSample = sampleZSlopeSafe(vp.zbuf, ZBUF_RES, pu, pv);
         const zDiffNear = pDepth - sampleFloatNearest(vp.zMinNear, ZBUF_RES, pu, pv);
-        const zSlopeBias = 0.0022 / Math.max(0.20, cosTheta);
-        const zNearLo = 0.004 + zSlopeBias;
-        const zNearHi = 0.012 + zSlopeBias * 1.4;
-        if (zDiffNear > zNearHi)
-            continue;
-        const wVis = 1 - smoothstep(zNearLo, zNearHi, zDiffNear);
+        let wVis;
+        if (zSample.isCliff) {
+            const zSlopeBias = 0.0020 / Math.max(0.22, cosTheta);
+            const zNearLo = 0.0035 + zSlopeBias;
+            const zNearHi = 0.0105 + zSlopeBias * 1.25;
+            if (zDiffNear > zNearHi)
+                continue;
+            wVis = 1 - smoothstep(zNearLo, zNearHi, zDiffNear);
+        }
+        else {
+            const tanSlope = Math.min(5.0, Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta)) / Math.max(0.14, cosTheta));
+            const zBilDiff = pDepth - zSample.z;
+            const zBilTol = 0.0032 + 0.0014 * tanSlope;
+            if (zBilDiff > zBilTol * 2.0)
+                continue;
+            const zPenHi = 0.022 + 0.0040 * tanSlope;
+            if (zDiffNear > zPenHi)
+                continue;
+            wVis = (1 - smoothstep(zBilTol * 0.8, zBilTol * 2.0, zBilDiff)) *
+                (1 - 0.65 * smoothstep(0.010 + 0.0025 * tanSlope, zPenHi, zDiffNear));
+        }
         const zDiffWide = pDepth - sampleFloatBilinear(vp.zMinWide, ZBUF_RES, pu, pv);
         if (zDiffWide >= 0.12)
             continue;
@@ -3347,7 +3842,10 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
         let effR = sR;
         let effG = sG;
         let effB = sB;
-        if (camIdx === 2 || cosTheta < 0.26 || erodedA < 0.72) {
+        // Always guard grazing angles (cosTheta < 0.30) even when erodedA == 1.0, because internal
+        // foreground-over-foreground silhouettes (e.g. skin jawline against opaque dark hair behind it!)
+        // have erodedA == 1.0; whiteWash still overrides chalk-white baseRgba on steep nose slopes.
+        if (camIdx === 2 || cosTheta < 0.30 || erodedA < 0.78) {
             sampleRgbBilinear(vp.photoLowRgb, PHOTO_RES, puPhoto, pvPhoto, lowTmp);
             const lR = clamp(lowTmp[0] * vp.gainR, 0, 255);
             const lG = clamp(lowTmp[1] * vp.gainG, 0, 255);
@@ -3355,20 +3853,20 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             const lumaLow = 0.299 * lR + 0.587 * lG + 0.114 * lB;
             const lumaBase = 0.299 * bR + 0.587 * bG + 0.114 * bB;
             const satBase = Math.max(bR, bG, bB) - Math.min(bR, bG, bB);
-            const whiteWash = smoothstep(208, 232, lumaBase) *
-                (1 - smoothstep(10, 24, satBase)) *
-                smoothstep(0.45, 0.72, cosTheta);
+            const whiteWash = smoothstep(204, 230, lumaBase) *
+                (1 - smoothstep(12, 26, satBase)) *
+                smoothstep(0.20, 0.52, cosTheta);
             const mismatch = Math.max(Math.abs(lumaLow - lumaBase) / 255, (Math.abs(lR - bR) + Math.abs(lG - bG) + Math.abs(lB - bB)) / 765);
             const grazeFactor = camIdx === 2
                 ? 1.0
-                : 1 - smoothstep(0.12, 0.26, cosTheta) * smoothstep(0.40, 0.72, erodedA);
-            const trust = Math.max(whiteWash, 1 - grazeFactor * smoothstep(camIdx === 0 ? 0.24 : 0.16, camIdx === 0 ? 0.44 : 0.30, mismatch));
+                : Math.max(1 - smoothstep(0.14, 0.30, cosTheta), 1 - smoothstep(0.40, 0.78, erodedA));
+            const trust = Math.max(whiteWash, 1 - grazeFactor * smoothstep(camIdx === 0 ? 0.20 : 0.16, camIdx === 0 ? 0.38 : 0.30, mismatch));
             const detKeep = trust * trust;
             effR = clamp(bR * (1 - trust) + lR * trust + (sR - lR) * detKeep, 0, 255);
             effG = clamp(bG * (1 - trust) + lG * trust + (sG - lG) * detKeep, 0, 255);
             effB = clamp(bB * (1 - trust) + lB * trust + (sB - lB) * detKeep, 0, 255);
         }
-        const ang = camIdx === 0 ? smoothstep(0.12, 0.50, cosTheta) : smoothstep(0.20, 0.72, cosTheta);
+        const ang = camIdx === 0 ? smoothstep(0.14, 0.48, cosTheta) : smoothstep(0.20, 0.72, cosTheta);
         const camBoost = camIdx === 0 ? 2.4 : 1.30;
         const w = ang * ang * camBoost * wAlpha * wVis * wOcc;
         if (w <= 0.005)
@@ -3462,10 +3960,23 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             const pv = 0.5 - pmy / (2 * pDepth * TAN_HALF);
             if (pu <= 0.002 || pu >= 0.998 || pv <= 0.002 || pv >= 0.998)
                 continue;
+            const zSampleSide = sampleZSlopeSafe(vp.zbuf, ZBUF_RES, pu, pv);
             const zDiffNear = pDepth - sampleFloatNearest(vp.zMinNear, ZBUF_RES, pu, pv);
-            if (zDiffNear > 0.014)
-                continue;
-            const wVis = 1 - smoothstep(0.005, 0.014, zDiffNear);
+            let wVis;
+            if (zSampleSide.isCliff) {
+                if (zDiffNear > 0.014)
+                    continue;
+                wVis = 1 - smoothstep(0.005, 0.014, zDiffNear);
+            }
+            else {
+                const sideTanSlope = Math.min(4.5, Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta)) / Math.max(0.25, cosTheta));
+                const zBilDiff = pDepth - zSampleSide.z;
+                const zBilTol = 0.0035 + 0.0014 * sideTanSlope;
+                if (zBilDiff > zBilTol * 2.0 || zDiffNear > 0.020 + 0.0038 * sideTanSlope)
+                    continue;
+                wVis = (1 - smoothstep(zBilTol * 0.8, zBilTol * 2.0, zBilDiff)) *
+                    (1 - 0.55 * smoothstep(0.009, 0.020 + 0.0038 * sideTanSlope, zDiffNear));
+            }
             const zDiffWide = pDepth - sampleFloatBilinear(vp.zMinWide, ZBUF_RES, pu, pv);
             if (zDiffWide >= 0.12)
                 continue;
@@ -3501,9 +4012,9 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             const satBase = Math.max(bR, bG, bB) - Math.min(bR, bG, bB);
             // Raw voxel base sometimes bakes white background onto dark vehicle windows; trust photo 100% there.
             // Steep slopes (nose wings, cosTheta < 0.5) are excluded so white wash never overrides geometry.
-            const whiteBaseWashout = smoothstep(208, 232, lumaBase) *
-                (1 - smoothstep(10, 24, satBase)) *
-                smoothstep(0.45, 0.72, cosTheta);
+            const whiteBaseWashout = smoothstep(204, 230, lumaBase) *
+                (1 - smoothstep(12, 26, satBase)) *
+                smoothstep(0.28, 0.62, cosTheta);
             const lumaDiff = Math.abs(lumaLow - lumaBase) / 255;
             const rgbDiff = (Math.abs(lR - bR) + Math.abs(lG - bG) + Math.abs(lB - bB)) / 765;
             const chromaDiff = Math.abs((lR - lB) - (bR - bB)) / 255;
@@ -4040,7 +4551,7 @@ async function enhanceGlbWithMultiview4K(glbBuffer, viewPngBuffers) {
         : viewPngBuffers.length === 3
             ? [0, 1, 3]
             : [0, 1, 2, 3];
-    const views = await Promise.all(camIndices.map((camIdx, i) => prepareViewData(viewPngBuffers[i], camIdx, pos, idx, uv, baseRgba, texW, texH)));
+    const views = await Promise.all(camIndices.map((camIdx, i) => prepareViewData(viewPngBuffers[i], camIdx, pos, nrm, idx, uv, baseRgba, texW, texH)));
     const [baseGainR, baseGainG, baseGainB] = calibrateColorGains(views, pos, nrm, uv, baseRgba, texW, texH);
     const texTotal = texW * texH;
     const outRgba = new Uint8Array(texTotal * 4);
@@ -4118,7 +4629,7 @@ async function enhanceGlbWithMultiview4K(glbBuffer, viewPngBuffers) {
                 const hB = clamp(bB + (w0 * db0 + w1 * db1 + w2 * db2), 0, 255);
                 evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, hR, hG, hB, true, rgbTmp, lowTmp, projOut);
                 if (projOut[0] > 0.01) {
-                    const blend = Math.min(0.94, smoothstep(0.015, 0.42, Math.min(1, projOut[1])) * 0.94);
+                    const blend = Math.min(0.975, smoothstep(0.015, 0.40, Math.min(1, projOut[1])) * 0.975);
                     outRgba[baseOff] = clamp(Math.round(hR * (1 - blend) + projOut[2] * blend), 0, 255);
                     outRgba[baseOff + 1] = clamp(Math.round(hG * (1 - blend) + projOut[3] * blend), 0, 255);
                     outRgba[baseOff + 2] = clamp(Math.round(hB * (1 - blend) + projOut[4] * blend), 0, 255);
