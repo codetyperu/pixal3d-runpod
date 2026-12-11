@@ -782,6 +782,19 @@ def _enforce_stage1_silhouette_solid(
     if not keep_u.any():
         return out, 0
 
+    # Filter out open outer-contour margin crescents (#198 top-of-hair backward spike):
+    # components whose dilated ring mostly touches the non-interior exterior get dropped.
+    for cid in range(1, n_u + 1):
+        if not keep_u[cid]:
+            continue
+        comp_c = (lbl_u == cid)
+        ring_c = ndimage.binary_dilation(comp_c, structure=np.ones((3, 3), dtype=bool)) & (~comp_c)
+        outer_touch = int((ring_c & (~interior_256)).sum()) / max(1, int(ring_c.sum()))
+        if outer_touch > 0.22:
+            keep_u[cid] = False
+    if not keep_u.any():
+        return out, 0
+
     big_uncov_256 = keep_u[lbl_u]
     fill_sel = big_uncov_256[ys, xs] & uncov_ray
     if not fill_sel.any():
@@ -798,7 +811,7 @@ def _enforce_stage1_silhouette_solid(
         iz_front = 63 - np.argmax(occ_cov[:, ::-1], axis=1)
         iz_back = np.argmax(occ_cov, axis=1)
         cov_pts_list.append(np.stack([xs[cov_mask], ys[cov_mask]], axis=-1).astype(np.float32))
-        cov_z_list.append((0.75 * iz_back + 0.25 * iz_front).astype(np.float32))
+        cov_z_list.append((0.50 * iz_back + 0.50 * iz_front).astype(np.float32))
 
     rim_256 = (edt_512 >= 3.0).reshape(256, 2, 256, 2).all(axis=(1, 3)) & (~interior_256)
     if rim_256.any():
@@ -817,7 +830,7 @@ def _enforce_stage1_silhouette_solid(
             rz_front = 63 - np.argmax(rocc_c[:, ::-1], axis=1)
             rz_back = np.argmax(rocc_c, axis=1)
             cov_pts_list.append(np.stack([rx[rcov], ry[rcov]], axis=-1).astype(np.float32))
-            cov_z_list.append((0.75 * rz_back + 0.25 * rz_front).astype(np.float32))
+            cov_z_list.append((0.50 * rz_back + 0.50 * rz_front).astype(np.float32))
 
     if cov_pts_list:
         pts_cov = np.concatenate(cov_pts_list, axis=0)
@@ -2347,7 +2360,7 @@ def _solid_to_glb(
     texture_size: int,
     remesh: bool = True,
     remesh_band: float = 1.0,
-    remesh_project: float = 0.0,
+    remesh_project: float = 0.55,
     silhouette_rgba: Optional[Image.Image] = None,
     camera_params: Optional[Dict[str, float]] = None,
     is_mv: bool = False,
@@ -2384,7 +2397,7 @@ def _solid_to_glb(
     cm = cumesh.CuMesh()
     cm.init(vertices, faces)
     cm.remove_small_connected_components(2e-3)
-    cm.fill_holes(max_hole_perimeter=8e-2)
+    cm.fill_holes(max_hole_perimeter=4e-2)
     orig_vertices, orig_faces = cm.read()
 
     # Build BVH strictly on real Stage-2 decoded mesh BEFORE any backplate sealing so texture projection
@@ -2414,10 +2427,10 @@ def _solid_to_glb(
             import cellocut_remesh
 
             t_rem = time.time()
-            dc_res = min(full_res, 512)
+            dc_res = min(full_res, 640)
             dc_band = max(float(remesh_band), 1.0)
             rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
-            eff_proj = max(0.0, min(float(remesh_project), 0.50))
+            eff_proj = max(0.0, min(float(remesh_project), 0.70))
             solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
                 remesh_vertices,
                 remesh_faces.long(),
@@ -2427,9 +2440,9 @@ def _solid_to_glb(
                 qef=False,
                 sign_mode="solid",
                 fill=20.0,
-                smooth_iters=2,
-                smooth_lambda=0.45,
-                smooth_mu=-0.47,
+                smooth_iters=1,
+                smooth_lambda=0.38,
+                smooth_mu=-0.40,
                 # Case #158: 1.0% dropped detached rear wheels on multi-part
                 # vehicles (Toyota Gaia, ~0.9-1.2% of faces); 0.1% preserves
                 # them while still stripping tiny floating artifacts.
@@ -2447,7 +2460,7 @@ def _solid_to_glb(
                 cm.init(solid_v.cuda().float().contiguous(), solid_f.cuda().int().contiguous())
                 solid_ok = True
                 print(
-                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={eff_proj:.2f}, smooth=2): "
+                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={eff_proj:.2f}, smooth=1): "
                     f"{solid_v.shape[0]} verts, {solid_f.shape[0]} faces in {time.time() - t_rem:.2f}s",
                     flush=True,
                 )
@@ -3039,7 +3052,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
     remesh_band = float(inp.get("remesh_band", 1.0))
-    remesh_project = float(inp.get("remesh_project", 0.0))
+    remesh_project = float(inp.get("remesh_project", 0.55))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 

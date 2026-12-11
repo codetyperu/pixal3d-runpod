@@ -1154,26 +1154,42 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     area = torch.empty((tets.shape[0], 4), dtype=tet_pts.dtype, device=tets.device)
     shell = torch.empty(tets.shape[0], dtype=torch.bool, device=tets.device)
     d_tet = torch.empty(tets.shape[0], dtype=tet_pts.dtype, device=tets.device)
+    q_tet = torch.empty((tets.shape[0], 3), dtype=tri_verts.dtype, device=device)
     for s in range(0, tets.shape[0], _VOXEL_CHUNK):
         chunk = tets[s:s + _VOXEL_CHUNK]
         fv = tet_pts[chunk[:, tet_faces]]                                     # (n, 4, 3, 3)
         area[s:s + _VOXEL_CHUNK] = 0.5 * torch.cross(fv[:, :, 1] - fv[:, :, 0], fv[:, :, 2] - fv[:, :, 0], dim=-1).norm(dim=-1)
-        d_chunk = _udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[0].to(tets.device, dtype=tet_pts.dtype)
+        d_raw, q_raw = _udf_exact(tet_pts[chunk].mean(1).to(tri_verts.dtype).to(device), tri_verts, tree=tree)[:2]
+        q_tet[s:s + _VOXEL_CHUNK] = q_raw
+        d_chunk = d_raw.to(tets.device, dtype=tet_pts.dtype)
         d_tet[s:s + _VOXEL_CHUNK] = d_chunk
         shell[s:s + _VOXEL_CHUNK] = d_chunk < 0.95 * eps
-        del chunk, fv, d_chunk
+        del chunk, fv, d_raw, q_raw, d_chunk
     hull = outside & ~shell
 
     # shell tets are solid, hull tets outside; the cut runs over face areas, (1 + fill)x higher between
     # two shell or two non-shell tets, so it follows the shell and only crosses open space to close small openings
-    j = nbr.clamp(min=0)
     # Case #177: seal perforated thin outer clothing/hat shells over narrow inner skull cavities
     # without webbing external gaps (fingers/mugs/handles where d_tet >> 0.034 * scale).
     d_lo = max(2.5 * eps, 0.018 * scale) if scale > 0 else (4.0 * eps)
     d_hi = max(5.0 * eps, 0.034 * scale) if scale > 0 else (7.5 * eps)
+    cand_idx = ((~shell) & (~hull) & (d_tet < d_hi)).nonzero(as_tuple=True)[0]
+    sandwiched = torch.zeros_like(shell)
+    if cand_idx.numel() > 0:
+        for cs in range(0, cand_idx.numel(), _VOXEL_CHUNK):
+            ci = cand_idx[cs:cs + _VOXEL_CHUNK]
+            p_c = tet_pts[tets[ci]].mean(1).to(device=device, dtype=tri_verts.dtype)
+            q_c = q_tet[ci.to(device)]
+            d_c = d_tet[ci].to(device=device, dtype=tri_verts.dtype)
+            p_opp = p_c + 1.25 * (p_c - q_c)
+            d_opp = _udf_exact(p_opp, tri_verts, tree=tree)[0]
+            sandwiched[ci] = (d_opp <= 0.95 * d_c).to(tets.device)
+    del q_tet
+    j = nbr.clamp(min=0)
     d_pair = torch.maximum(d_tet[:, None], d_tet[j])
     ramp = ((d_pair - d_lo) / max(1e-9, d_hi - d_lo)).clamp(0.0, 1.0)
-    eff_fill = 0.35 + (fill - 0.35) * ramp
+    any_sand = sandwiched[:, None] | sandwiched[j]
+    eff_fill = torch.where(any_sand, 0.35 + (fill - 0.35) * ramp, torch.full_like(ramp, float(fill)))
     mult = torch.where(shell[:, None] == shell[j], torch.where(shell[:, None], 1.0 + fill, 1.0 + eff_fill), 1.0)
     cap = torch.where(nbr >= 0, area * mult, 0.0)
     free = ~shell & ~hull
@@ -1426,15 +1442,37 @@ def remesh_narrow_band_dc(
         del tri_face_normals_all
     tick()  # DC done
 
-    # Step 5: project_back and color sampling share one closest-point query
-    need_query = (project_back > 0 or colors is not None) and dual_verts.numel() > 0
+    # Step 5: post-process first (filter, poles, smooth), then project_back and color sampling
+    # share one closest-point query so smoothing is snapped back onto crisp facial creases
+    if (new_faces.numel() > 0
+            and (drop_small_components > 0 or drop_inverted_components
+                 or drop_enclosed_components)):
+        new_faces = _filter_components(
+            dual_verts, new_faces,
+            min_fraction=drop_small_components if drop_small_components > 0 else 0.0,
+            drop_inverted=drop_inverted_components,
+            drop_enclosed=drop_enclosed_components)
+
     out_colors = None
+    if fix_poles and new_faces.numel() > 0:
+        dual_verts, new_faces, out_colors = _fix_poles(
+            dual_verts, new_faces, out_colors)
+
+    if smooth_iters > 0 and dual_verts.numel() > 0 and new_faces.numel() > 0:
+        dual_verts = _taubin_smooth(dual_verts, new_faces,
+                                    iters=int(smooth_iters),
+                                    lam=float(smooth_lambda),
+                                    mu=float(smooth_mu),
+                                    progress_callback=tick)
+    tick()  # post-process done
+
+    need_query = (project_back > 0 or colors is not None) and dual_verts.numel() > 0
     if need_query:
         d, closest_pts, closest_tri = _udf_exact(dual_verts, tri_verts_g, tree=_band_tree)
 
         if project_back > 0:
             # only verts near the input, not lids over openings closed in solid mode
-            back = (d <= 4.0 * cell_size)[:, None]
+            back = (d <= 1.75 * cell_size)[:, None]
             dual_verts = torch.where(back, torch.lerp(dual_verts, closest_pts, float(project_back)), dual_verts)
 
         if colors is not None:
@@ -1460,28 +1498,6 @@ def remesh_narrow_band_dc(
             out_colors = (bu.unsqueeze(-1) * tri_c[:, 0]
                           + bv.unsqueeze(-1) * tri_c[:, 1]
                           + bw.unsqueeze(-1) * tri_c[:, 2])
-
-    # Step 6: post-process
-    if (new_faces.numel() > 0
-            and (drop_small_components > 0 or drop_inverted_components
-                 or drop_enclosed_components)):
-        new_faces = _filter_components(
-            dual_verts, new_faces,
-            min_fraction=drop_small_components if drop_small_components > 0 else 0.0,
-            drop_inverted=drop_inverted_components,
-            drop_enclosed=drop_enclosed_components)
-
-    if fix_poles and new_faces.numel() > 0:
-        dual_verts, new_faces, out_colors = _fix_poles(
-            dual_verts, new_faces, out_colors)
-    tick()  # post-process done
-
-    if smooth_iters > 0 and dual_verts.numel() > 0 and new_faces.numel() > 0:
-        dual_verts = _taubin_smooth(dual_verts, new_faces,
-                                    iters=int(smooth_iters),
-                                    lam=float(smooth_lambda),
-                                    mu=float(smooth_mu),
-                                    progress_callback=tick)
 
     # drop dual verts no face uses (voxels without crossings)
     if dual_verts.numel() > 0 and new_faces.numel() > 0:
