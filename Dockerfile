@@ -130,6 +130,21 @@ RUN mkdir -p /opt/models/torch \
     && python3 -c "from huggingface_hub import snapshot_download; snapshot_download('camenduru/dinov3-vitl16-pretrain-lvd1689m', local_dir='/opt/models/dinov3'); snapshot_download('Ruicheng/moge-2-vitl', local_dir='/opt/models/moge2')"
 
 WORKDIR /app
-COPY handler.py cellocut_remesh.py flex_gemm_autotune.json /app/
+
+# Node.js v20.18.1 runtime for the GLB post-processing CLI (4K multiview
+# enhancement + meshopt + WebP compression offloaded from the Python worker).
+RUN wget -qO /tmp/node.tar.xz https://nodejs.org/dist/v20.18.1/node-v20.18.1-linux-x64.tar.xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm -f /tmp/node.tar.xz
+
+# Node externals for glb_postprocess_cli.cjs (sharp, meshoptimizer,
+# @gltf-transform/*, adm-zip) installed under /opt/glb-post so they never
+# bust the code COPY layer cache.
+RUN npm install --prefix /opt/glb-post --no-audit --no-fund \
+    sharp@0.33.5 meshoptimizer@0.23.0 \
+    @gltf-transform/core@4.2.1 @gltf-transform/extensions@4.2.1 @gltf-transform/functions@4.2.1 \
+    adm-zip@0.5.16
+
+COPY handler.py cellocut_remesh.py flex_gemm_autotune.json glb_postprocess_cli.cjs /app/
 
 CMD ["python3", "-u", "/app/handler.py"]

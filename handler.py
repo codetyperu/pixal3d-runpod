@@ -2325,6 +2325,28 @@ def _filter_solid_mesh_components(
                     flush=True,
                 )
 
+            # Case #249: mid-air floating phantom islands (duplicate hands/blobs).
+            # Inside solid_v (before the glTF Y-up swap at the texture export,
+            # vertices[:, 1], vertices[:, 2] = vertices[:, 2], -vertices[:, 1]),
+            # axis 2 (Z) is vertical UP: main_min[2] is the floor/feet,
+            # main_max[2] is the head. Ground-level detached parts (#158 wheels)
+            # touch main_floor and are therefore preserved.
+            main_floor_z = float(main_min[2])
+            main_height_z = float(main_max[2] - main_min[2])
+            floating_phantom = (
+                count < int(n_faces * 0.045)
+                and float(c_min[2]) > main_floor_z + 0.08 * main_height_z
+                and min_dist > 0.008 * main_span
+            )
+            if floating_phantom:
+                drop_lut[cid] = True
+                print(
+                    f"[pixal3d] Dropped mid-air floating phantom component: faces={count}, "
+                    f"floor_z={float(c_min[2]):.4f} (main_floor={main_floor_z:.4f}), "
+                    f"min_dist={min_dist:.4f}",
+                    flush=True,
+                )
+
         keep_lut = keep_lut & ~drop_lut
     except Exception as sliver_exc:
         print(f"[pixal3d] Notice: sliver/pole geometry analysis skipped: {sliver_exc}", flush=True)
@@ -2558,7 +2580,7 @@ def _solid_to_glb(
                     qef=False,
                     sign_mode="solid",
                     fill=20.0,
-                    smooth_iters=1,
+                    smooth_iters=2,
                     smooth_lambda=0.38,
                     smooth_mu=-0.40,
                     # Case #158: 1.0% dropped detached rear wheels on multi-part
@@ -2590,7 +2612,7 @@ def _solid_to_glb(
                     qef=False,
                     sign_mode="solid",
                     fill=20.0,
-                    smooth_iters=1,
+                    smooth_iters=2,
                     smooth_lambda=0.38,
                     smooth_mu=-0.40,
                     drop_small_components=0.001,
@@ -2607,7 +2629,7 @@ def _solid_to_glb(
                 cm.init(solid_v.cuda().float().contiguous(), solid_f.cuda().int().contiguous())
                 solid_ok = True
                 print(
-                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={eff_proj:.2f}, smooth=1): "
+                    f"[pixal3d] CelloCut solid DC (res={dc_res}, band={dc_band}, proj={eff_proj:.2f}, smooth=2): "
                     f"{solid_v.shape[0]} verts, {solid_f.shape[0]} faces in {time.time() - t_rem:.2f}s",
                     flush=True,
                 )
@@ -2726,23 +2748,65 @@ def _solid_to_glb(
             n_miss = int(miss.sum().item())
             if n_miss > 0 and bool(donor_mask.any()):
                 donor_mask_np = donor_mask.detach().cpu().numpy()
-                vox_world = ((coords.float() + 0.5) * voxel_size + aabb_t[0]).detach().cpu().numpy()
-                donor_pts = vox_world[donor_mask_np]
                 donor_indices = np.flatnonzero(donor_mask_np)
-                miss_pts = valid_pos[miss].detach().cpu().numpy()
-                tree3d = scipy.spatial.cKDTree(donor_pts)
-                k_nn = min(8, donor_pts.shape[0])
-                d_nn, idx_nn = tree3d.query(miss_pts, k=k_nn, workers=-1)
-                if k_nn == 1:
-                    mapped_idx = torch.from_numpy(donor_indices[idx_nn]).to(attr_volume.device, dtype=torch.long)
-                    fill_attrs = attr_volume[mapped_idx]
-                else:
-                    w = 1.0 / np.maximum(d_nn.astype(np.float32), 1e-5)
-                    w /= w.sum(axis=-1, keepdims=True)
-                    w_t = torch.from_numpy(w).to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
-                    mapped_idx = torch.from_numpy(donor_indices[idx_nn]).to(attr_volume.device, dtype=torch.long)
-                    nb_attrs = attr_volume[mapped_idx].to(sampled.dtype)
-                    fill_attrs = (nb_attrs * w_t).sum(dim=1)
+                donor_indices_t = torch.from_numpy(donor_indices).to(
+                    device=attr_volume.device, dtype=torch.long
+                )
+                vox_world_t = (coords.float() + 0.5) * voxel_size.float() + aabb_t[0].float()
+                donor_pts_cuda = vox_world_t[donor_mask].float()
+                miss_pts_cuda = valid_pos[miss].float()
+                k_nn = min(8, donor_pts_cuda.shape[0])
+                try:
+                    # GPU chunked cdist nearest-voxel search (replaces the slow
+                    # single-core scipy cKDTree on CPU).
+                    out_idx = torch.empty(
+                        (miss_pts_cuda.shape[0], k_nn),
+                        dtype=torch.long,
+                        device=miss_pts_cuda.device,
+                    )
+                    out_d = torch.empty(
+                        (miss_pts_cuda.shape[0], k_nn),
+                        dtype=torch.float32,
+                        device=miss_pts_cuda.device,
+                    )
+                    for _s in range(0, miss_pts_cuda.shape[0], 4096):
+                        _chunk = miss_pts_cuda[_s : _s + 4096]
+                        _dists = torch.cdist(_chunk, donor_pts_cuda)
+                        _topv, _topi = torch.topk(_dists, k=k_nn, dim=1, largest=False)
+                        out_idx[_s : _s + _chunk.shape[0]] = _topi
+                        out_d[_s : _s + _chunk.shape[0]] = _topv
+                    mapped_idx = donor_indices_t[out_idx.reshape(-1)].reshape(
+                        miss_pts_cuda.shape[0], k_nn
+                    )
+                    if k_nn == 1:
+                        fill_attrs = attr_volume[mapped_idx.squeeze(1)]
+                    else:
+                        w = 1.0 / torch.clamp(out_d, min=1e-5)
+                        w = w / w.sum(dim=-1, keepdim=True)
+                        w_t = w.to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
+                        nb_attrs = attr_volume[mapped_idx].to(sampled.dtype)
+                        fill_attrs = (nb_attrs * w_t).sum(dim=1)
+                except Exception as gpu_nn_exc:
+                    print(
+                        f"[pixal3d] Notice: GPU cdist voxel NN failed, CPU cKDTree fallback: {gpu_nn_exc}",
+                        flush=True,
+                    )
+                    donor_pts = vox_world_t.detach().cpu().numpy()[donor_mask_np]
+                    miss_pts = miss_pts_cuda.detach().cpu().numpy()
+                    tree3d = scipy.spatial.cKDTree(donor_pts)
+                    d_nn, idx_nn = tree3d.query(miss_pts, k=k_nn, workers=-1)
+                    if k_nn == 1:
+                        mapped_idx = torch.from_numpy(donor_indices[idx_nn]).to(
+                            attr_volume.device, dtype=torch.long
+                        )
+                        fill_attrs = attr_volume[mapped_idx]
+                    else:
+                        w = 1.0 / np.maximum(d_nn.astype(np.float32), 1e-5)
+                        w /= w.sum(axis=-1, keepdims=True)
+                        w_t = torch.from_numpy(w).to(device=attr_volume.device, dtype=sampled.dtype).unsqueeze(-1)
+                        mapped_idx = torch.from_numpy(donor_indices[idx_nn]).to(attr_volume.device, dtype=torch.long)
+                        nb_attrs = attr_volume[mapped_idx].to(sampled.dtype)
+                        fill_attrs = (nb_attrs * w_t).sum(dim=1)
                 sampled[miss] = fill_attrs.to(sampled.dtype)
                 print(
                     f"[pixal3d] 3D-nearest voxel filled {n_miss} sparse/void-black texels (non_void={non_void_ratio:.3f})",
@@ -2754,16 +2818,34 @@ def _solid_to_glb(
     attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device="cuda", dtype=sampled.dtype)
     attrs[mask] = sampled
 
-    mask_np = mask.cpu().numpy()
-    base_color = np.clip(attrs[..., attr_layout["base_color"]].cpu().numpy() * 255, 0, 255).astype(np.uint8)
-    metallic = np.clip(attrs[..., attr_layout["metallic"]].cpu().numpy() * 255, 0, 255).astype(np.uint8)
-    roughness = np.clip(attrs[..., attr_layout["roughness"]].cpu().numpy() * 255, 0, 255).astype(np.uint8)
+    # Seam padding ONLY outside UV islands (never modifies interior texels): 4
+    # iterations of fast GPU 3x3 masked-average dilation on CUDA that ONLY
+    # writes ~mask background seam pixels. Replaces 3 slow single-core
+    # cv2.inpaint(TELEA) calls at 4096x4096 (~20s CPU stall).
+    import torch.nn.functional as F
 
-    # Seam padding ONLY outside UV islands (never modifies interior texels)
-    mask_inv = (~mask_np).astype(np.uint8)
-    base_color = cv2.inpaint(base_color, mask_inv, 3, cv2.INPAINT_TELEA)
-    metallic = cv2.inpaint(metallic, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
-    roughness = cv2.inpaint(roughness, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+    if bool((~mask).any()):
+        mask_work = mask.clone()
+        mask_f = mask_work.float().unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+        filled_f = attrs.float().permute(2, 0, 1).unsqueeze(0) * mask_f
+        for _ in range(4):
+            if not bool((~mask_work).any()):
+                break
+            nbr_has_fill = F.max_pool2d(mask_f, kernel_size=3, stride=1, padding=1) > 0
+            den = F.avg_pool2d(mask_f, kernel_size=3, stride=1, padding=1)
+            num = F.avg_pool2d(filled_f, kernel_size=3, stride=1, padding=1)
+            avg = (num / den.clamp(min=1e-6))[0].permute(1, 2, 0).to(attrs.dtype)
+            upd = (~mask_work) & nbr_has_fill[0, 0]
+            if not bool(upd.any()):
+                break
+            attrs = torch.where(upd.unsqueeze(-1), avg, attrs)
+            mask_work = mask_work | upd
+            mask_f = mask_work.float().unsqueeze(0).unsqueeze(0)
+            filled_f = attrs.float().permute(2, 0, 1).unsqueeze(0) * mask_f
+
+    base_color = np.clip(attrs[..., attr_layout["base_color"]].float().cpu().numpy() * 255, 0, 255).astype(np.uint8)
+    metallic = np.clip(attrs[..., attr_layout["metallic"]].float().cpu().numpy() * 255, 0, 255).astype(np.uint8).reshape(texture_size, texture_size, 1)
+    roughness = np.clip(attrs[..., attr_layout["roughness"]].float().cpu().numpy() * 255, 0, 255).astype(np.uint8).reshape(texture_size, texture_size, 1)
     opaque_alpha = np.full((*base_color.shape[:2], 1), 255, dtype=np.uint8)
 
     material = trimesh.visual.material.PBRMaterial(
@@ -3199,14 +3281,14 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
     remesh_band = float(inp.get("remesh_band", 0.60))
-    remesh_project = float(inp.get("remesh_project", 0.78))
+    remesh_project = float(inp.get("remesh_project", 0.68))
     manual_fov = float(inp.get("manual_fov", -1.0))
-    max_num_tokens = int(inp.get("max_num_tokens", 81920))
+    max_num_tokens = int(inp.get("max_num_tokens", 57344))
 
-    steps_default = int(inp.get("steps", 22))
+    steps_default = int(inp.get("steps", 20))
     ss_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
     shape_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.5, "rescale_t": 3.0}
-    tex_steps = min(steps_default, 18) if "steps" in inp else 18
+    tex_steps = min(steps_default, 14) if "steps" in inp else 14
     tex_params = {"steps": tex_steps, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
     if isinstance(inp.get("sparse_structure_sampler_params"), dict):
         ss_params.update(inp["sparse_structure_sampler_params"])
@@ -3230,7 +3312,8 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         silhouette_camera_params: Optional[Dict[str, float]] = None
 
         if is_mv:
-            rgba_views = [load_input_image(v) for v in views_input[:4]]
+            with ThreadPoolExecutor(max_workers=4) as _vpool:
+                rgba_views = list(_vpool.map(load_input_image, views_input[:4]))
             pipeline = get_mv_pipeline()
             pipeline._silhouette_guard_ctx = None
             if not inp.get("transforms"):
@@ -3259,35 +3342,62 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             except Exception as exc:
                 if not _is_cuda_oom(exc):
                     raise
+                # Case #249 tier-1 OOM retry: free VRAM, keep pipeline_type and
+                # low_vram UNCHANGED (False on 32GB), retry with fewer tokens.
                 gc.collect()
                 torch.cuda.empty_cache()
-                pipeline.low_vram = True
-                pipeline.cpu()
-                _offload_cond_extractors(pipeline)
-                pipeline._device = torch.device("cuda")
-                torch.cuda.empty_cache()
-                fallback_pipeline_type = pipeline_type
-                fallback_max_tokens = max_num_tokens
-                if pipeline_type == "1536_cascade":
-                    fallback_pipeline_type = "1024_cascade"
-                    fallback_max_tokens = min(max_num_tokens, 32768)
+                tier1_max_tokens = min(max_num_tokens, 49152)
                 print(
-                    f"[pixal3d] CUDA OOM on {pipeline_type}, retrying with low_vram=True "
-                    f"pipeline_type={fallback_pipeline_type} max_num_tokens={fallback_max_tokens}",
+                    f"[pixal3d] CUDA OOM on {pipeline_type}, tier-1 retry "
+                    f"max_num_tokens={tier1_max_tokens} (low_vram unchanged)",
                     flush=True,
                 )
-                with torch.inference_mode():
-                    mesh_list, (_, _, grid_res) = pipeline.run_mv(
-                        mv_bundle,
-                        seed=seed,
-                        sparse_structure_sampler_params=ss_params,
-                        shape_slat_sampler_params=shape_params,
-                        tex_slat_sampler_params=tex_params,
-                        return_latent=True,
-                        pipeline_type=fallback_pipeline_type,
-                        max_num_tokens=fallback_max_tokens,
+                try:
+                    with torch.inference_mode():
+                        mesh_list, (_, _, grid_res) = pipeline.run_mv(
+                            mv_bundle,
+                            seed=seed,
+                            sparse_structure_sampler_params=ss_params,
+                            shape_slat_sampler_params=shape_params,
+                            tex_slat_sampler_params=tex_params,
+                            return_latent=True,
+                            pipeline_type=pipeline_type,
+                            max_num_tokens=tier1_max_tokens,
+                        )
+                        mesh = mesh_list[0]
+                except Exception as exc2:
+                    if not _is_cuda_oom(exc2):
+                        raise
+                    # Case #249 tier-2 OOM retry: low_vram CPU offload, keep
+                    # 1536_cascade and NEVER drop below 49152 tokens (32768
+                    # caused cascade token pruning -> blocky coarse cubes on
+                    # flat torso/shorts).
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    pipeline.low_vram = True
+                    pipeline.cpu()
+                    _offload_cond_extractors(pipeline)
+                    pipeline._device = torch.device("cuda")
+                    torch.cuda.empty_cache()
+                    fallback_pipeline_type = "1536_cascade"
+                    fallback_max_tokens = 49152
+                    print(
+                        f"[pixal3d] CUDA OOM tier-1 failed, tier-2 retry with low_vram=True "
+                        f"pipeline_type={fallback_pipeline_type} max_num_tokens={fallback_max_tokens}",
+                        flush=True,
                     )
-                    mesh = mesh_list[0]
+                    with torch.inference_mode():
+                        mesh_list, (_, _, grid_res) = pipeline.run_mv(
+                            mv_bundle,
+                            seed=seed,
+                            sparse_structure_sampler_params=ss_params,
+                            shape_slat_sampler_params=shape_params,
+                            tex_slat_sampler_params=tex_params,
+                            return_latent=True,
+                            pipeline_type=fallback_pipeline_type,
+                            max_num_tokens=fallback_max_tokens,
+                        )
+                        mesh = mesh_list[0]
         else:
             raw_img = load_input_image(inp.get("image", ""))
             pipeline = get_single_pipeline()
@@ -3326,37 +3436,66 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             except Exception as exc:
                 if not _is_cuda_oom(exc):
                     raise
+                # Case #249 tier-1 OOM retry: free VRAM, keep pipeline_type and
+                # low_vram UNCHANGED (False on 32GB), retry with fewer tokens.
                 gc.collect()
                 torch.cuda.empty_cache()
-                pipeline.low_vram = True
-                pipeline.cpu()
-                _offload_cond_extractors(pipeline)
-                pipeline._device = torch.device("cuda")
-                torch.cuda.empty_cache()
-                fallback_pipeline_type = pipeline_type
-                fallback_max_tokens = max_num_tokens
-                if pipeline_type == "1536_cascade":
-                    fallback_pipeline_type = "1024_cascade"
-                    fallback_max_tokens = min(max_num_tokens, 32768)
+                tier1_max_tokens = min(max_num_tokens, 49152)
                 print(
-                    f"[pixal3d] CUDA OOM on {pipeline_type}, retrying with low_vram=True "
-                    f"pipeline_type={fallback_pipeline_type} max_num_tokens={fallback_max_tokens}",
+                    f"[pixal3d] CUDA OOM on {pipeline_type}, tier-1 retry "
+                    f"max_num_tokens={tier1_max_tokens} (low_vram unchanged)",
                     flush=True,
                 )
-                with torch.inference_mode():
-                    mesh_list, (_, _, grid_res) = pipeline.run(
-                        img_prep,
-                        camera_params=camera_params,
-                        seed=seed,
-                        sparse_structure_sampler_params=ss_params,
-                        shape_slat_sampler_params=shape_params,
-                        tex_slat_sampler_params=tex_params,
-                        preprocess_image=False,
-                        return_latent=True,
-                        pipeline_type=fallback_pipeline_type,
-                        max_num_tokens=fallback_max_tokens,
+                try:
+                    with torch.inference_mode():
+                        mesh_list, (_, _, grid_res) = pipeline.run(
+                            img_prep,
+                            camera_params=camera_params,
+                            seed=seed,
+                            sparse_structure_sampler_params=ss_params,
+                            shape_slat_sampler_params=shape_params,
+                            tex_slat_sampler_params=tex_params,
+                            preprocess_image=False,
+                            return_latent=True,
+                            pipeline_type=pipeline_type,
+                            max_num_tokens=tier1_max_tokens,
+                        )
+                        mesh = mesh_list[0]
+                except Exception as exc2:
+                    if not _is_cuda_oom(exc2):
+                        raise
+                    # Case #249 tier-2 OOM retry: low_vram CPU offload, keep
+                    # 1536_cascade and NEVER drop below 49152 tokens (32768
+                    # caused cascade token pruning -> blocky coarse cubes on
+                    # flat torso/shorts).
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    pipeline.low_vram = True
+                    pipeline.cpu()
+                    _offload_cond_extractors(pipeline)
+                    pipeline._device = torch.device("cuda")
+                    torch.cuda.empty_cache()
+                    fallback_pipeline_type = "1536_cascade"
+                    fallback_max_tokens = 49152
+                    print(
+                        f"[pixal3d] CUDA OOM tier-1 failed, tier-2 retry with low_vram=True "
+                        f"pipeline_type={fallback_pipeline_type} max_num_tokens={fallback_max_tokens}",
+                        flush=True,
                     )
-                    mesh = mesh_list[0]
+                    with torch.inference_mode():
+                        mesh_list, (_, _, grid_res) = pipeline.run(
+                            img_prep,
+                            camera_params=camera_params,
+                            seed=seed,
+                            sparse_structure_sampler_params=ss_params,
+                            shape_slat_sampler_params=shape_params,
+                            tex_slat_sampler_params=tex_params,
+                            preprocess_image=False,
+                            return_latent=True,
+                            pipeline_type=fallback_pipeline_type,
+                            max_num_tokens=fallback_max_tokens,
+                        )
+                        mesh = mesh_list[0]
             finally:
                 pipeline._silhouette_guard_ctx = None
 
@@ -3382,6 +3521,54 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 silhouette_rgba=silhouette_rgba,
                 silhouette_camera_params=silhouette_camera_params,
             )
+            # Offload 4K multiview ZNCC/relief enhancement + meshopt + WebP +
+            # mesh_stats onto the container Node CLI (glb_postprocess_cli.cjs).
+            t_post_start = time.time()
+            _post_extra: Dict[str, Any] = {}
+            _post_cli = "/app/glb_postprocess_cli.cjs"
+            if os.path.isfile(_post_cli):
+                try:
+                    import subprocess
+
+                    view_paths: List[str] = []
+                    if is_mv:
+                        for _vi, _vim in enumerate(rgba_views[:4]):
+                            _vp = os.path.join(workdir, f"v{_vi}.png")
+                            _vim.save(_vp)
+                            view_paths.append(_vp)
+                    job_json_path = os.path.join(workdir, "post_job.json")
+                    out_glb_path = os.path.join(workdir, "model_final.glb")
+                    with open(job_json_path, "w", encoding="utf-8") as _jf:
+                        json.dump(
+                            {
+                                "rawGlbPath": glb_path,
+                                "outGlbPath": out_glb_path,
+                                "viewPaths": view_paths,
+                                "isPixal3D": True,
+                                "isPaint": False,
+                            },
+                            _jf,
+                        )
+                    subprocess.run(
+                        ["node", "--max-old-space-size=4096", _post_cli, job_json_path],
+                        env={**os.environ, "NODE_PATH": "/opt/glb-post/node_modules"},
+                        timeout=120,
+                        check=True,
+                    )
+                    with open(job_json_path + ".result.json", "r", encoding="utf-8") as _rf:
+                        post_res = json.load(_rf)
+                    glb_path = out_glb_path
+                    raw_size = os.path.getsize(glb_path)
+                    _post_extra = {
+                        "already_finalized": True,
+                        "mesh_stats": post_res.get("stats"),
+                        "postprocess_sec": round(time.time() - t_post_start, 2),
+                    }
+                except Exception as post_err:
+                    print(
+                        f"[pixal3d] Warning: Node GLB post-processing failed, uploading raw GLB: {post_err}",
+                        flush=True,
+                    )
             t_up = time.time()
             try:
                 final_glb_url = upload_glb_direct(glb_path, upload_url, public_glb_url)
@@ -3400,6 +3587,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     "is_first_job": is_first_job,
                     "boot_metrics": _BOOT_METRICS,
                 }
+                res_up.update(_post_extra)
                 if bool(inp.get("include_autotune_cache", False)):
                     res_up["autotune_cache_gz_base64"] = _export_autotune_cache_b64()
                     res_up["device_name"] = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
@@ -3462,6 +3650,14 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 pass
         try:
+            if (
+                pipeline is not None
+                and not _use_low_vram()
+                and getattr(pipeline, "low_vram", False)
+            ):
+                # Case #249: un-stick a tier-2 low_vram=True so the next job on
+                # a 32GB GPU does not inherit the CPU-offload pipeline state.
+                pipeline.low_vram = False
             if pipeline is not None:
                 _restore_pipeline_to_gpu(pipeline)
         except Exception:
