@@ -1171,13 +1171,17 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     # two shell or two non-shell tets, so it follows the shell and only crosses open space to close small openings
     # Case #177: seal perforated thin outer clothing/hat shells over narrow inner skull cavities
     # without webbing external gaps (fingers/mugs/handles where d_tet >> 0.034 * scale).
+    # Case #209: sub-millimeter collar/neck crack sealing (< 1.5 mm seams stay bridged).
+    # Case #234: finger-separation tuning - tighten the max bridged crevice from 2.5 mm to 1.7 mm
+    # so thin separated details (inter-finger gaps ~1.0-1.8 mm) are not webbed into a mitten even
+    # at raised dc_res (>= 896), while >= 1.7 mm finger/limb separations survive.
     # 4-Direction Tangent-Plane Open-Crevice Escape Guard: an opposing wall alone does not make a tet
     # sandwiched; a collar-to-neck trench, glasses-to-visor slot, glasses-arm-to-head gap or finger gap
     # also has a wall across it but stays open along the tangent plane, so probe 4 tangent directions
     # at two radii: only tets confined in ALL 8 tangent probes stay sandwiched (a true enclosed
     # double-wall pocket like #177 Santa's skull-under-hat cavity).
-    d_lo = max(2.2 * eps, 0.014 * scale) if scale > 0 else (4.0 * eps)
-    d_hi = max(4.2 * eps, 0.025 * scale) if scale > 0 else (7.0 * eps)
+    d_lo = max(2.2 * eps, 0.010 * scale) if scale > 0 else (4.0 * eps)
+    d_hi = max(4.2 * eps, 0.017 * scale) if scale > 0 else (7.0 * eps)
     cand_idx = ((~shell) & (~hull) & (d_tet < d_hi)).nonzero(as_tuple=True)[0]
     sandwiched = torch.zeros_like(shell)
     if cand_idx.numel() > 0:

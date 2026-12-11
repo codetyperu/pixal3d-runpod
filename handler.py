@@ -1742,6 +1742,36 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
         print(f"[pixal3d] Warning: MV turntable core-axis shift skipped: {exc}", flush=True)
 
     views = _align_side_profiles_projective_consistency(views)
+
+    # Clip impossible 180 deg Back (views[2]) horizontal phantom-limb overhangs
+    # against the 0 deg Front (views[0]) silhouette.
+    try:
+        if len(views) >= 3:
+            W2, H2 = views[2].size
+            if views[0].size != (W2, H2):
+                views[0] = views[0].convert("RGBA").resize((W2, H2), Image.Resampling.BILINEAR)
+            if views[2].mode != "RGBA":
+                views[2] = views[2].convert("RGBA")
+            a0 = np.array(views[0].convert("RGBA").resize((W2, H2), Image.Resampling.BILINEAR))[..., 3] > 24
+            arr2 = np.array(views[2].convert("RGBA"), dtype=np.uint8)
+            a2 = arr2[..., 3] > 24
+            from scipy import ndimage
+
+            rad = max(8, int(round(0.014 * W2)))
+            dil_front_mirror = ndimage.binary_dilation(np.fliplr(a0), iterations=rad)
+            overhang = a2 & (~dil_front_mirror)
+            fg2 = int(a2.sum())
+            ov_px = int(overhang.sum())
+            if fg2 > 0 and 0 < ov_px < int(0.12 * fg2):
+                arr2[overhang, 3] = 0
+                views[2] = Image.fromarray(arr2)
+                print(
+                    f"[pixal3d] Clipped rear-view phantom overhang: {ov_px} px ({100.0 * ov_px / fg2:.2f}%)",
+                    flush=True,
+                )
+    except Exception as exc:
+        print(f"[pixal3d] Warning: rear-view phantom overhang clip skipped: {exc}", flush=True)
+
     return views
 
 
@@ -1874,7 +1904,20 @@ def _align_side_profiles_projective_consistency(views: List[Image.Image]) -> Lis
 
 def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optional[List[Any]] = None) -> Dict[str, Any]:
     v_count = len(rgba_views)
-    if transforms_override and len(transforms_override) >= v_count:
+    if not transforms_override and v_count == 4:
+        # Duplicate the Front view once so multiview_fusion="average" yields an
+        # exact [0.40, 0.20, 0.20, 0.20] Front-dominant 3D structure & shape
+        # conditioning without touching external extractor code.
+        rgba_views = [rgba_views[0], rgba_views[0], rgba_views[1], rgba_views[2], rgba_views[3]]
+        v_count = 5
+        mats = [
+            CANONICAL_TRANSFORMS_4[0],
+            CANONICAL_TRANSFORMS_4[0],
+            CANONICAL_TRANSFORMS_4[1],
+            CANONICAL_TRANSFORMS_4[2],
+            CANONICAL_TRANSFORMS_4[3],
+        ]
+    elif transforms_override and len(transforms_override) >= v_count:
         mats = transforms_override[:v_count]
     elif v_count == 2:
         # Front (0 deg) + Back (180 deg)
@@ -2501,31 +2544,61 @@ def _solid_to_glb(
             import cellocut_remesh
 
             t_rem = time.time()
-            dc_res = min(full_res, 640)
-            dc_band = max(float(remesh_band), 1.0)
+            dc_res = min(full_res, 896)
+            dc_band = max(float(remesh_band), 0.72)
             rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
             eff_proj = max(0.0, min(float(remesh_project), 0.70))
-            solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
-                remesh_vertices,
-                remesh_faces.long(),
-                resolution=dc_res,
-                band=dc_band,
-                project_back=eff_proj,
-                qef=False,
-                sign_mode="solid",
-                fill=20.0,
-                smooth_iters=1,
-                smooth_lambda=0.38,
-                smooth_mu=-0.40,
-                # Case #158: 1.0% dropped detached rear wheels on multi-part
-                # vehicles (Toyota Gaia, ~0.9-1.2% of faces); 0.1% preserves
-                # them while still stripping tiny floating artifacts.
-                drop_small_components=0.001,
-                drop_inverted_components=True,
-                drop_enclosed_components=True,
-                center=center,
-                scale=rs_scale,
-            )
+            try:
+                solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
+                    remesh_vertices,
+                    remesh_faces.long(),
+                    resolution=dc_res,
+                    band=dc_band,
+                    project_back=eff_proj,
+                    qef=False,
+                    sign_mode="solid",
+                    fill=20.0,
+                    smooth_iters=1,
+                    smooth_lambda=0.38,
+                    smooth_mu=-0.40,
+                    # Case #158: 1.0% dropped detached rear wheels on multi-part
+                    # vehicles (Toyota Gaia, ~0.9-1.2% of faces); 0.1% preserves
+                    # them while still stripping tiny floating artifacts.
+                    drop_small_components=0.001,
+                    drop_inverted_components=True,
+                    drop_enclosed_components=True,
+                    center=center,
+                    scale=rs_scale,
+                )
+            except torch.cuda.OutOfMemoryError:
+                # Retry once at the conservative 640/1.0 settings after freeing VRAM.
+                print(
+                    f"[pixal3d] Notice: CelloCut solid DC OOM at res={dc_res}, band={dc_band}; "
+                    f"retrying at res={min(full_res, 640)}, band=1.0",
+                    flush=True,
+                )
+                torch.cuda.empty_cache()
+                dc_res = min(full_res, 640)
+                dc_band = 1.0
+                rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
+                solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
+                    remesh_vertices,
+                    remesh_faces.long(),
+                    resolution=dc_res,
+                    band=dc_band,
+                    project_back=eff_proj,
+                    qef=False,
+                    sign_mode="solid",
+                    fill=20.0,
+                    smooth_iters=1,
+                    smooth_lambda=0.38,
+                    smooth_mu=-0.40,
+                    drop_small_components=0.001,
+                    drop_inverted_components=True,
+                    drop_enclosed_components=True,
+                    center=center,
+                    scale=rs_scale,
+                )
             if solid_v.shape[0] > 100 and solid_f.shape[0] > 100:
                 try:
                     solid_v, solid_f = _filter_solid_mesh_components(solid_v, solid_f)
@@ -3125,15 +3198,16 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 1.0))
+    remesh_band = float(inp.get("remesh_band", 0.72))
     remesh_project = float(inp.get("remesh_project", 0.55))
     manual_fov = float(inp.get("manual_fov", -1.0))
     max_num_tokens = int(inp.get("max_num_tokens", 49152))
 
-    steps_default = int(inp.get("steps", 12))
+    steps_default = int(inp.get("steps", 18))
     ss_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
     shape_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.5, "rescale_t": 3.0}
-    tex_params = {"steps": steps_default, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
+    tex_steps = steps_default if "steps" in inp else 14
+    tex_params = {"steps": tex_steps, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
     if isinstance(inp.get("sparse_structure_sampler_params"), dict):
         ss_params.update(inp["sparse_structure_sampler_params"])
     if isinstance(inp.get("shape_slat_sampler_params"), dict):
