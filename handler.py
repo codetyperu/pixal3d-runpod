@@ -2544,10 +2544,10 @@ def _solid_to_glb(
             import cellocut_remesh
 
             t_rem = time.time()
-            dc_res = min(full_res, 896)
-            dc_band = max(float(remesh_band), 0.72)
+            dc_res = min(full_res, 1024)
+            dc_band = max(float(remesh_band), 0.60)
             rs_scale = (dc_res + 3.0 * dc_band) / dc_res * scale
-            eff_proj = max(0.0, min(float(remesh_project), 0.70))
+            eff_proj = max(0.0, min(float(remesh_project), 0.85))
             try:
                 solid_v, solid_f, _ = cellocut_remesh.remesh_narrow_band_dc(
                     remesh_vertices,
@@ -3194,19 +3194,19 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     randomize_seed = bool(inp.get("randomize_seed", True))
     seed = random.randint(0, 2**31 - 1) if randomize_seed or inp.get("seed") is None else int(inp["seed"])
     texture_size = max(512, min(4096, int(inp.get("texture_size", 4096))))
-    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 450_000))))
+    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 750_000))))
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
-    remesh_band = float(inp.get("remesh_band", 0.72))
-    remesh_project = float(inp.get("remesh_project", 0.55))
+    remesh_band = float(inp.get("remesh_band", 0.60))
+    remesh_project = float(inp.get("remesh_project", 0.78))
     manual_fov = float(inp.get("manual_fov", -1.0))
-    max_num_tokens = int(inp.get("max_num_tokens", 49152))
+    max_num_tokens = int(inp.get("max_num_tokens", 81920))
 
-    steps_default = int(inp.get("steps", 18))
+    steps_default = int(inp.get("steps", 22))
     ss_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
     shape_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.5, "rescale_t": 3.0}
-    tex_steps = steps_default if "steps" in inp else 14
+    tex_steps = min(steps_default, 18) if "steps" in inp else 18
     tex_params = {"steps": tex_steps, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
     if isinstance(inp.get("sparse_structure_sampler_params"), dict):
         ss_params.update(inp["sparse_structure_sampler_params"])
