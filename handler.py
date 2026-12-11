@@ -1742,36 +1742,45 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
         print(f"[pixal3d] Warning: MV turntable core-axis shift skipped: {exc}", flush=True)
 
     views = _align_side_profiles_projective_consistency(views)
+    views = _clip_rear_view_phantom_overhang(views)
+    return views
 
-    # Clip impossible 180 deg Back (views[2]) horizontal phantom-limb overhangs
-    # against the 0 deg Front (views[0]) silhouette.
+
+def _clip_rear_view_phantom_overhang(views: List[Image.Image]) -> List[Image.Image]:
+    """
+    Clips impossible 180 deg Back (views[2]) horizontal/vertical phantom-limb overhangs
+    (e.g. Case #234/#254 rear raised fingers spread wider/higher above shoulders than 0 deg Front)
+    against a 1.4% Euclidean dilation of the mirrored 0 deg Front (views[0]) silhouette.
+    Runs unconditionally on ALL 4-view jobs (even when canonical `transforms` are passed!).
+    """
     try:
         if len(views) >= 3:
-            W2, H2 = views[2].size
-            if views[0].size != (W2, H2):
-                views[0] = views[0].convert("RGBA").resize((W2, H2), Image.Resampling.BILINEAR)
-            if views[2].mode != "RGBA":
-                views[2] = views[2].convert("RGBA")
-            a0 = np.array(views[0].convert("RGBA").resize((W2, H2), Image.Resampling.BILINEAR))[..., 3] > 24
-            arr2 = np.array(views[2].convert("RGBA"), dtype=np.uint8)
+            v0 = views[0].convert("RGBA")
+            v2 = views[2].convert("RGBA")
+            W2, H2 = v2.size
+            v0_match = v0.resize((W2, H2), Image.Resampling.BILINEAR) if v0.size != (W2, H2) else v0
+            a0 = np.array(v0_match)[..., 3] > 24
+            arr2 = np.array(v2, dtype=np.uint8)
             a2 = arr2[..., 3] > 24
             from scipy import ndimage
 
             rad = max(8, int(round(0.014 * W2)))
-            dil_front_mirror = ndimage.binary_dilation(np.fliplr(a0), iterations=rad)
-            overhang = a2 & (~dil_front_mirror)
-            fg2 = int(a2.sum())
-            ov_px = int(overhang.sum())
-            if fg2 > 0 and 0 < ov_px < int(0.12 * fg2):
-                arr2[overhang, 3] = 0
-                views[2] = Image.fromarray(arr2)
-                print(
-                    f"[pixal3d] Clipped rear-view phantom overhang: {ov_px} px ({100.0 * ov_px / fg2:.2f}%)",
-                    flush=True,
-                )
+            front_mirror = np.fliplr(a0)
+            if bool(front_mirror.any()):
+                dil_front_mirror = ndimage.distance_transform_edt(~front_mirror) <= float(rad)
+                overhang = a2 & (~dil_front_mirror)
+                fg2 = int(a2.sum())
+                ov_px = int(overhang.sum())
+                if fg2 > 0 and 0 < ov_px < int(0.12 * fg2):
+                    arr2[overhang] = 0
+                    views = list(views)
+                    views[2] = Image.fromarray(arr2)
+                    print(
+                        f"[pixal3d] Clipped rear-view phantom overhang: {ov_px} px ({100.0 * ov_px / fg2:.2f}%)",
+                        flush=True,
+                    )
     except Exception as exc:
         print(f"[pixal3d] Warning: rear-view phantom overhang clip skipped: {exc}", flush=True)
-
     return views
 
 
@@ -3276,7 +3285,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     randomize_seed = bool(inp.get("randomize_seed", True))
     seed = random.randint(0, 2**31 - 1) if randomize_seed or inp.get("seed") is None else int(inp["seed"])
     texture_size = max(512, min(4096, int(inp.get("texture_size", 4096))))
-    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 750_000))))
+    decimation_target = max(50_000, min(1_000_000, int(inp.get("decimation_target", 1_000_000))))
     upload_url = str(inp.get("upload_url") or "").strip()
     public_glb_url = str(inp.get("public_glb_url") or "").strip() or None
     remesh = bool(inp.get("remesh", True))
@@ -3318,6 +3327,9 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             pipeline._silhouette_guard_ctx = None
             if not inp.get("transforms"):
                 rgba_views = _canonicalize_mv_views(rgba_views)
+            else:
+                rgba_views = _align_side_profiles_projective_consistency(rgba_views)
+                rgba_views = _clip_rear_view_phantom_overhang(rgba_views)
             if bool(inp.get("enhance_front_texture_mv", False)):
                 front_hi_rgba = rgba_views[0]
                 front_camera_params = {
