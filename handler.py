@@ -457,6 +457,7 @@ def _attach_cond_extractors(pipe: Any, is_mv: bool, use_low_vram: bool) -> None:
         }
         for key, cfg in cfgs.items():
             ext = cls(**cfg)
+            ext._is_tex_extractor = key == "tex_1024"
             ext.naf_model = shared_naf if cfg.get("use_naf_upsample") else None
             ext.eval()
             if not use_low_vram:
@@ -576,8 +577,18 @@ def _install_sparse_proj_patch() -> None:
             },
         }
 
+    _orig_mv_image_for = Pixal3DMVImageTo3DPipeline._image_for
+
+    def _geom_safe_mv_image_for(views: dict, image_cond_model: Any) -> torch.Tensor:
+        if not getattr(image_cond_model, "_is_tex_extractor", False) and "geom_images" in views:
+            size = image_cond_model.image_size
+            if size in views["geom_images"]:
+                return views["geom_images"][size]
+        return _orig_mv_image_for(views, image_cond_model)
+
     Pixal3DImageTo3DPipeline.get_proj_cond_shape = _fast_single_get_proj_cond_shape
     Pixal3DMVImageTo3DPipeline.get_proj_cond_shape = _fast_mv_get_proj_cond_shape
+    Pixal3DMVImageTo3DPipeline._image_for = staticmethod(_geom_safe_mv_image_for)
     _SPARSE_PROJ_PATCHED = True
     print("[pixal3d] Installed exact O(K) sparse voxel back-projection patch (saves ~19.7 GiB VRAM)", flush=True)
 
@@ -1278,10 +1289,172 @@ def load_input_image(image_input: str) -> Image.Image:
     return img.convert("RGBA")
 
 
-def _to_cond_tensor(image: Image.Image, image_size: int) -> torch.Tensor:
+def _strip_cast_ground_shadow_rgba(pil_im: Image.Image) -> Image.Image:
+    """
+    Universal lateral cast ground-shadow stripper (#274):
+    Removes horizontal studio floor-shadow tongues extending out from a plinth/base/feet
+    while strictly preserving physical grey/dark pedestals, rims, wheels, and feet.
+    """
+    try:
+        from scipy import ndimage
+
+        rgba = np.array(pil_im.convert("RGBA"), dtype=np.uint8)
+        h, w = rgba.shape[:2]
+        alpha = rgba[..., 3]
+        fg_ys = np.where((alpha >= 96).any(axis=1))[0]
+        if fg_ys.size == 0:
+            return pil_im
+        y_top = int(fg_ys[0])
+        y_bot = int(fg_ys[-1])
+        obj_h = y_bot - y_top + 1
+        if obj_h < int(round(h * 0.15)):
+            return pil_im
+
+        max_seg_thick = max(14, int(round(obj_h * 0.115)))
+        air_gap_req = max(14, int(round(obj_h * 0.018)))
+        max_start_from_bot = max(16, int(round(obj_h * 0.14)))
+        bridge_pinhole = 8
+
+        rgb_i16 = rgba[..., :3].astype(np.int16)
+        luma_all = (0.299 * rgb_i16[..., 0] + 0.587 * rgb_i16[..., 1] + 0.114 * rgb_i16[..., 2]).astype(np.float32)
+        sat_all = (rgb_i16.max(axis=2) - rgb_i16.min(axis=2)).astype(np.int16)
+
+        grad_all = np.zeros((h, w), dtype=np.int16)
+        if h > 4 and w > 4:
+            gx = np.abs(rgb_i16[1:-1, 2:] - rgb_i16[1:-1, :-2]).max(axis=2)
+            gy = np.abs(rgb_i16[2:, 1:-1] - rgb_i16[:-2, 1:-1]).max(axis=2)
+            interior_ok = (
+                (alpha[1:-1, :-2] >= 160)
+                & (alpha[1:-1, 2:] >= 160)
+                & (alpha[:-2, 1:-1] >= 160)
+                & (alpha[2:, 1:-1] >= 160)
+            )
+            grad_all[1:-1, 1:-1] = np.where(interior_ok, np.maximum(gx, gy), 0)
+
+        is_shadow_col = np.zeros(w, dtype=bool)
+        seg_y0 = np.full(w, -1, dtype=np.int32)
+        seg_y1 = np.full(w, -1, dtype=np.int32)
+        min_yb = max(0, y_bot - max_start_from_bot)
+        fg24 = alpha >= 24
+
+        for x in range(w):
+            col_fg = fg24[:, x]
+            cand = np.where(col_fg[min_yb : y_bot + 1])[0]
+            if cand.size == 0:
+                continue
+            yb = min_yb + int(cand[-1])
+            yt = yb
+            air_run = 0
+            aborted = False
+            for y in range(yb - 1, -1, -1):
+                if col_fg[y]:
+                    if air_run <= bridge_pinhole:
+                        yt = y
+                        air_run = 0
+                        if yb - yt + 1 > max_seg_thick:
+                            aborted = True
+                            break
+                    else:
+                        break
+                else:
+                    air_run += 1
+                    if air_run >= air_gap_req:
+                        break
+            if aborted or air_run < air_gap_req or (yb - yt + 1) > max_seg_thick:
+                continue
+
+            sl_fg = col_fg[yt : yb + 1]
+            n = int(sl_fg.sum())
+            if n < 4:
+                continue
+            sl_luma = luma_all[yt : yb + 1, x][sl_fg]
+            if bool((sl_luma < 85.0).any()):
+                continue
+            sl_grad = grad_all[yt : yb + 1, x][sl_fg].copy()
+            if sl_grad.size > 4:
+                sl_grad[:2] = 0
+                sl_grad[-2:] = 0
+            if int((sl_grad >= 30).sum()) > max(1, n // 33):
+                continue
+            sl_r = rgb_i16[yt : yb + 1, x, 0][sl_fg]
+            sl_g = rgb_i16[yt : yb + 1, x, 1][sl_fg]
+            sl_b = rgb_i16[yt : yb + 1, x, 2][sl_fg]
+            sl_sat = sat_all[yt : yb + 1, x][sl_fg]
+            sh_mask = (
+                (sl_luma >= 95.0)
+                & (sl_luma <= 242.0)
+                & (sl_sat <= 52)
+                & (sl_b >= sl_r + 4)
+                & (sl_b >= sl_g)
+                & (sl_grad <= 26)
+            )
+            if float(sh_mask.sum()) / float(n) >= 0.80:
+                is_shadow_col[x] = True
+                seg_y0[x] = yt
+                seg_y1[x] = yb
+
+        for x in range(2, w - 2):
+            if not is_shadow_col[x] and (is_shadow_col[x - 1] or is_shadow_col[x - 2]) and (is_shadow_col[x + 1] or is_shadow_col[x + 2]):
+                ref_l = x - 1 if is_shadow_col[x - 1] else x - 2
+                ref_r = x + 1 if is_shadow_col[x + 1] else x + 2
+                is_shadow_col[x] = True
+                seg_y0[x] = min(int(seg_y0[ref_l]), int(seg_y0[ref_r]))
+                seg_y1[x] = max(int(seg_y1[ref_l]), int(seg_y1[ref_r]))
+
+        min_run_w = max(16, int(round(w * 0.03)))
+        stripped = 0
+        x = 0
+        out_alpha = alpha.copy()
+        while x < w:
+            if not is_shadow_col[x]:
+                x += 1
+                continue
+            x_end = x
+            while x_end + 1 < w and is_shadow_col[x_end + 1]:
+                x_end += 1
+            if x_end - x + 1 >= min_run_w:
+                for cx in range(x, x_end + 1):
+                    cy0 = max(0, int(seg_y0[cx]) - 3)
+                    cy1 = min(h, int(seg_y1[cx]) + 4)
+                    stripped += int((out_alpha[cy0:cy1, cx] > 0).sum())
+                    out_alpha[cy0:cy1, cx] = 0
+            x = x_end + 1
+
+        if stripped <= 0:
+            return pil_im
+
+        # Drop any tiny (<0.2%) residual crumbs left detached by shadow removal
+        core = out_alpha >= 48
+        lbl, n_cc = ndimage.label(core, structure=np.ones((3, 3), dtype=bool))
+        if n_cc > 1:
+            cnt = np.bincount(lbl.ravel())
+            cnt[0] = 0
+            max_c = int(cnt.max())
+            crumb_lut = (cnt > 0) & (cnt < max(16, int(round(0.002 * max_c))))
+            crumb_lut[0] = False
+            crumbs = crumb_lut[lbl]
+            if crumbs.any():
+                out_alpha[ndimage.binary_dilation(crumbs, iterations=2)] = 0
+
+        out_rgba = rgba.copy()
+        out_rgba[..., 3] = out_alpha
+        print(f"[pixal3d] Stripped lateral cast ground shadow: {stripped} px", flush=True)
+        return Image.fromarray(out_rgba, mode="RGBA")
+    except Exception as exc:
+        print(f"[pixal3d] Notice: cast ground-shadow check skipped: {exc}", flush=True)
+        return pil_im
+
+
+def _to_cond_tensor(image: Image.Image, image_size: int, lift_black_floor: bool = False) -> torch.Tensor:
     im = image.convert("RGBA").resize((image_size, image_size), Image.Resampling.LANCZOS)
     alpha = torch.tensor(np.array(im.getchannel(3)), dtype=torch.float32) / 255.0
     rgb = torch.tensor(np.array(im.convert("RGB")), dtype=torch.float32).permute(2, 0, 1) / 255.0
+    if lift_black_floor:
+        # Pixal3D represents empty background air as RGB=(0,0,0) with no 4th alpha channel.
+        # Lifting opaque foreground black floor to 0.16 ONLY for geometry stages (SS + Shape,
+        # while Tex 1024 keeps true un-lifted RGB) prevents DINOv3 + flow denoisers from
+        # carving holes through black hair, dark eyes/eyebrows, dark fur, tires, or black outfits.
+        rgb = 0.16 + 0.84 * rgb
     return rgb * alpha.unsqueeze(0)
 
 
@@ -1986,11 +2159,16 @@ def _build_mv_bundle(rgba_views: List[Image.Image], transforms_override: Optiona
     camera_angle_x = torch.tensor([CANONICAL_CAMERA_ANGLE_X] * v_count, dtype=torch.float32)[None]
     camera_distance = torch.norm(transform_matrix[:, :, :3, 3], dim=-1)
     images = {
-        sz: torch.stack([_to_cond_tensor(im, sz) for im in rgba_views], dim=0)[None]
+        sz: torch.stack([_to_cond_tensor(im, sz, lift_black_floor=False) for im in rgba_views], dim=0)[None]
+        for sz in (512, 1024)
+    }
+    geom_images = {
+        sz: torch.stack([_to_cond_tensor(im, sz, lift_black_floor=True) for im in rgba_views], dim=0)[None]
         for sz in (512, 1024)
     }
     return {
         "images": images,
+        "geom_images": geom_images,
         "camera_angle_x": camera_angle_x,
         "camera_distance": camera_distance,
         "transform_matrix": transform_matrix,
@@ -2599,7 +2777,7 @@ def _solid_to_glb(
     bvh = cumesh.cuBVH(orig_vertices, orig_faces)
 
     remesh_vertices, remesh_faces = orig_vertices, orig_faces
-    if remesh and not is_mv and silhouette_rgba is not None and camera_params is not None:
+    if remesh and silhouette_rgba is not None and camera_params is not None:
         try:
             remesh_vertices, remesh_faces, sealed_px = _seal_residual_interior_backplate_gpu(
                 orig_vertices, orig_faces, silhouette_rgba, camera_params
@@ -3370,6 +3548,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         if is_mv:
             with ThreadPoolExecutor(max_workers=4) as _vpool:
                 rgba_views = list(_vpool.map(load_input_image, views_input[:4]))
+            rgba_views = [
+                _strip_cast_ground_shadow_rgba(v) if _has_alpha_cutout(v) else v
+                for v in rgba_views
+            ]
             pipeline = get_mv_pipeline()
             pipeline._silhouette_guard_ctx = None
             raw_transforms = inp.get("transforms")
@@ -3399,6 +3581,19 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 rgba_views = _align_side_profiles_projective_consistency(rgba_views)
                 rgba_views = _clip_rear_view_phantom_overhang(rgba_views)
                 mv_transforms_arg = raw_transforms
+            if is_canonical_4 or not raw_transforms:
+                mv_front_512 = rgba_views[0].convert("RGBA").resize((512, 512), Image.Resampling.BILINEAR)
+                mv_front_cam = {
+                    "camera_angle_x": CANONICAL_CAMERA_ANGLE_X,
+                    "distance": CANONICAL_RADIUS,
+                    "mesh_scale": 1.0,
+                }
+                silhouette_rgba = mv_front_512
+                silhouette_camera_params = mv_front_cam
+                pipeline._silhouette_guard_ctx = {
+                    "alpha_512": np.array(mv_front_512)[:, :, 3],
+                    "camera_params": mv_front_cam,
+                }
             if bool(inp.get("enhance_front_texture_mv", False)):
                 front_hi_rgba = rgba_views[0]
                 front_camera_params = {
@@ -3485,7 +3680,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             if not _has_alpha_cutout(raw_img):
                 rembg = getattr(pipeline, "rembg_model", None) or _LAZY_REMBG_INSTANCE
                 raw_img = rembg(raw_img)
-            raw_img = _sanitize_cutout_rgba(raw_img)
+            raw_img = _strip_cast_ground_shadow_rgba(_sanitize_cutout_rgba(raw_img))
             img_prep = pipeline.preprocess_image(raw_img)
             camera_params = _estimate_camera_params(img_prep, manual_fov=manual_fov)
             aligned_512 = _prepare_aligned_hi_rgba(raw_img, target_res=512)
