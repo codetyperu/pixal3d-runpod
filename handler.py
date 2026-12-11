@@ -2181,10 +2181,16 @@ def _seal_residual_interior_backplate_gpu(
 def _filter_solid_mesh_components(
     vertices: torch.Tensor,
     faces: torch.Tensor,
+    min_ratio: float = 0.002,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Filters small disconnected floaters right after CelloCut (before CuMesh init/decimation/unify)
     without mutating triangle vertex winding or scrambling normals.
+
+    Case #224: additionally drops detached thin poles/slivers/ribbons (high slenderness or
+    extreme flatness, clearly detached from the main body by KDTree surface clearance) while
+    preserving compact detached parts such as the #158 Toyota Gaia wheels (low slenderness,
+    small extent, sitting inside the wheel arches close to the main mesh).
     """
     from scipy import sparse
 
@@ -2204,14 +2210,82 @@ def _filter_solid_mesh_components(
     if n_comp <= 1:
         return vertices, faces
 
+    # Case #224 fix: component label must be taken per VERTEX (KDTree clearance queries
+    # index vertices), not per face -- mixing the two caused a boolean-index size mismatch
+    # (n_faces vs n_verts) that silently skipped the whole sliver/pole analysis.
+    v_comp = v_labels  # v_labels is already indexed by vertex id
     f_comp = v_labels[f_np[:, 0]]
     comp_counts = np.bincount(f_comp, minlength=n_comp)
     # Case #158: detached rear wheels on multi-part vehicles (e.g. Toyota Gaia) are
     # ~0.9-1.2% of faces; the old 1.5% threshold deleted them. 0.2% keeps real
     # detached parts while still stripping tiny floating artifacts.
-    min_faces = max(250, int(n_faces * 0.002))
+    min_faces = max(250, int(n_faces * min_ratio))
     keep_lut = comp_counts >= min_faces
-    keep_lut[int(comp_counts.argmax())] = True
+    main_comp = int(comp_counts.argmax())
+    keep_lut[main_comp] = True
+
+    # ---- Case #224: detached sliver/pole/ribbon geometry analysis -------------------------
+    # Convert vertices to CPU float32 numpy once; build a KDTree on the (subsampled) main
+    # component so per-component clearance queries stay < ~3 ms.
+    try:
+        if isinstance(vertices, torch.Tensor):
+            v_np = vertices.detach().cpu().numpy().astype(np.float32)
+        else:
+            v_np = np.asarray(vertices, dtype=np.float32)
+
+        main_vert_idx = np.flatnonzero(v_comp == main_comp)
+        main_v = v_np[main_vert_idx]
+        main_min = main_v.min(axis=0)
+        main_max = main_v.max(axis=0)
+        main_span = float(max(1e-6, (main_max - main_min).max()))
+
+        from scipy.spatial import cKDTree
+
+        kd_src = main_v
+        if len(main_v) > 20000:
+            kd_src = main_v[:: max(1, len(main_v) // 20000)]
+        tree = cKDTree(kd_src)
+
+        comp_face_mask = f_comp[:, None] == np.arange(n_comp)[None, :]  # (n_faces, n_comp) bool
+        drop_lut = np.zeros(n_comp, dtype=bool)
+        for cid in range(n_comp):
+            if cid == main_comp or not bool(keep_lut[cid]):
+                continue
+            count = int(comp_counts[cid])
+            c_v = v_np[np.flatnonzero(v_comp == cid)]
+            if c_v.shape[0] == 0:
+                continue
+            c_min = c_v.min(axis=0)
+            c_max = c_v.max(axis=0)
+            ext = np.sort(c_max - c_min)  # e0 <= e1 <= e2: thickness, width, length
+            e0_, e1_, e2_ = float(ext[0]), float(ext[1]), float(ext[2])
+
+            c_v_sub = c_v
+            if len(c_v_sub) > 2000:
+                c_v_sub = c_v_sub[:: max(1, len(c_v_sub) // 2000)]
+            min_dist = float(tree.query(c_v_sub, k=1)[0].min())
+
+            slenderness = float(e2_ / max(e1_, 1e-6))
+            flatness = float(e2_ / max(e0_, 1e-6))
+
+            pole_like = (slenderness > 7.5) or (e2_ > 0.35 * main_span and e1_ < 0.05 * main_span)
+            sheet_like = flatness > 18.0 and e2_ > 0.35 * main_span
+            far_debris = min_dist > 0.10 * main_span and count < int(n_faces * 0.05)
+
+            if (pole_like and min_dist > 0.018 * main_span) or (
+                sheet_like and min_dist > 0.018 * main_span
+            ) or far_debris:
+                drop_lut[cid] = True
+                print(
+                    f"[pixal3d] Dropped detached sliver/pole component: faces={count}, "
+                    f"slenderness={slenderness:.2f}, min_dist={min_dist:.4f}",
+                    flush=True,
+                )
+
+        keep_lut = keep_lut & ~drop_lut
+    except Exception as sliver_exc:
+        print(f"[pixal3d] Notice: sliver/pole geometry analysis skipped: {sliver_exc}", flush=True)
+
     keep_mask = keep_lut[f_comp]
     if bool(keep_mask.all()):
         return vertices, faces
