@@ -16,6 +16,228 @@ module.exports = require("@gltf-transform/core");
 
 /***/ }),
 
+/***/ 176:
+/***/ (function(__unused_webpack_module, exports, __webpack_require__) {
+
+
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.normalizePaintedGlbPbr = normalizePaintedGlbPbr;
+const sharp_1 = __importDefault(__webpack_require__(288));
+const METALLIC_PROMPT_RE = /\b(bronze|gold|silver|metal|metallic|steel|chrome|brass|copper|iron|titanium|armor|robot|cyberpunk)\b|бронз|золот|серебр|метал|сталь|хром|латун|медь|желез|титан|доспех|рыцар|робот|киберпанк/i;
+function parseGlbV2(glbBuffer) {
+    if (glbBuffer.length < 20)
+        return null;
+    if (glbBuffer.readUInt32LE(0) !== 0x46546c67 || glbBuffer.readUInt32LE(4) !== 2)
+        return null;
+    let offset = 12;
+    let gltf = null;
+    let bin = Buffer.alloc(0);
+    while (offset + 8 <= glbBuffer.length) {
+        const chunkLen = glbBuffer.readUInt32LE(offset);
+        const chunkType = glbBuffer.readUInt32LE(offset + 4);
+        const chunkData = glbBuffer.subarray(offset + 8, offset + 8 + chunkLen);
+        if (chunkType === 0x4e4f534a) {
+            gltf = JSON.parse(chunkData.toString('utf8').replace(/\0+$/, ''));
+        }
+        else if (chunkType === 0x004e4942) {
+            bin = chunkData;
+        }
+        offset += 8 + chunkLen;
+    }
+    if (!gltf || !Array.isArray(gltf.bufferViews))
+        return null;
+    return { gltf, bin };
+}
+function buildGlbV2(gltf, bin) {
+    const jsonRaw = Buffer.from(JSON.stringify(gltf), 'utf8');
+    const jsonPad = (4 - (jsonRaw.length % 4)) % 4;
+    const jsonLen = jsonRaw.length + jsonPad;
+    const jsonChunk = Buffer.alloc(jsonLen, 0x20);
+    jsonRaw.copy(jsonChunk);
+    const binPad = (4 - (bin.length % 4)) % 4;
+    const binLen = bin.length + binPad;
+    const binChunk = Buffer.alloc(binLen, 0x00);
+    bin.copy(binChunk);
+    const totalLen = 12 + 8 + jsonLen + 8 + binLen;
+    const out = Buffer.alloc(totalLen);
+    out.writeUInt32LE(0x46546c67, 0);
+    out.writeUInt32LE(2, 4);
+    out.writeUInt32LE(totalLen, 8);
+    out.writeUInt32LE(jsonLen, 12);
+    out.writeUInt32LE(0x4e4f534a, 16);
+    jsonChunk.copy(out, 20);
+    const binHdrOff = 20 + jsonLen;
+    out.writeUInt32LE(binLen, binHdrOff);
+    out.writeUInt32LE(0x004e4942, binHdrOff + 4);
+    binChunk.copy(out, binHdrOff + 8);
+    return out;
+}
+function medianNonBlackLuma(data, channels) {
+    const lumas = [];
+    const step = Math.max(1, Math.floor(data.length / channels / 65536)) * channels;
+    for (let i = 0; i < data.length; i += step) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        if (r <= 12 && g <= 12 && b <= 12)
+            continue;
+        lumas.push(0.299 * r + 0.587 * g + 0.114 * b);
+    }
+    if (lumas.length === 0)
+        return 0;
+    lumas.sort((a, b) => a - b);
+    return lumas[Math.floor(lumas.length * 0.5)];
+}
+async function calibrateBaseColorPng(imgBytes, isMetallicPrompt) {
+    const { data, info } = await (0, sharp_1.default)(imgBytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const p50 = medianNonBlackLuma(data, info.channels);
+    const targetP50 = isMetallicPrompt ? 76 : 102;
+    if (!(p50 > 8 && p50 < targetP50))
+        return null;
+    const gamma = Math.max(0.56, Math.min(0.92, Math.log(targetP50 / 255) / Math.log(Math.max(18, p50) / 255)));
+    const lut = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+        lut[v] = Math.min(255, Math.max(0, Math.round(255 * Math.pow(v / 255, gamma))));
+    }
+    const out = Buffer.from(data);
+    const satBoost = isMetallicPrompt ? 1.04 : 1.08;
+    for (let i = 0; i < out.length; i += info.channels) {
+        const r = lut[out[i]];
+        const g = lut[out[i + 1]];
+        const b = lut[out[i + 2]];
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        out[i] = Math.min(255, Math.max(0, Math.round(luma + (r - luma) * satBoost)));
+        out[i + 1] = Math.min(255, Math.max(0, Math.round(luma + (g - luma) * satBoost)));
+        out[i + 2] = Math.min(255, Math.max(0, Math.round(luma + (b - luma) * satBoost)));
+    }
+    return (0, sharp_1.default)(out, {
+        raw: { width: info.width, height: info.height, channels: info.channels },
+    })
+        .png({ compressionLevel: 7 })
+        .toBuffer();
+}
+async function clampNonMetallicMrPng(imgBytes) {
+    const { data, info } = await (0, sharp_1.default)(imgBytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const out = Buffer.from(data);
+    for (let i = 0; i < out.length; i += info.channels) {
+        // glTF metallicRoughness: G = roughness (keep matte >= 138/255), B = metallic (suppress spurious metal reflection on skin/fabric)
+        out[i + 1] = Math.max(138, out[i + 1]);
+        out[i + 2] = Math.round(out[i + 2] * 0.1);
+    }
+    return (0, sharp_1.default)(out, {
+        raw: { width: info.width, height: info.height, channels: info.channels },
+    })
+        .png({ compressionLevel: 7 })
+        .toBuffer();
+}
+/**
+ * Calibrates painted PBR GLBs so dark delighted albedo displays vibrantly in Three.js
+ * and non-metallic surfaces (skin, hair, fabric) do not bake spurious metallic darkening.
+ */
+async function normalizePaintedGlbPbr(glbBuffer, promptText) {
+    try {
+        const parsed = parseGlbV2(glbBuffer);
+        if (!parsed || !Array.isArray(parsed.gltf.images) || parsed.gltf.images.length === 0) {
+            return glbBuffer;
+        }
+        const { gltf, bin } = parsed;
+        const isMetallicPrompt = METALLIC_PROMPT_RE.test(String(promptText || ''));
+        if (Array.isArray(gltf.materials)) {
+            for (const m of gltf.materials) {
+                if (m && typeof m === 'object')
+                    m.doubleSided = true;
+            }
+        }
+        const baseColorImgIdx = new Set();
+        const mrImgIdx = new Set();
+        for (const m of gltf.materials || []) {
+            const pbr = m?.pbrMetallicRoughness;
+            if (!pbr)
+                continue;
+            if (typeof pbr.baseColorTexture?.index === 'number') {
+                const src = gltf.textures?.[pbr.baseColorTexture.index]?.source;
+                if (typeof src === 'number')
+                    baseColorImgIdx.add(src);
+            }
+            if (typeof pbr.metallicRoughnessTexture?.index === 'number') {
+                const src = gltf.textures?.[pbr.metallicRoughnessTexture.index]?.source;
+                if (typeof src === 'number')
+                    mrImgIdx.add(src);
+            }
+        }
+        const imgIdxToReplacement = new Map();
+        for (const idx of baseColorImgIdx) {
+            const imgDef = gltf.images[idx];
+            if (!imgDef || typeof imgDef.bufferView !== 'number')
+                continue;
+            const bv = gltf.bufferViews[imgDef.bufferView];
+            if (!bv)
+                continue;
+            const raw = bin.subarray(bv.byteOffset || 0, (bv.byteOffset || 0) + bv.byteLength);
+            const updated = await calibrateBaseColorPng(raw, isMetallicPrompt);
+            if (updated) {
+                imgDef.mimeType = 'image/png';
+                imgIdxToReplacement.set(idx, updated);
+            }
+        }
+        if (!isMetallicPrompt) {
+            for (const idx of mrImgIdx) {
+                const imgDef = gltf.images[idx];
+                if (!imgDef || typeof imgDef.bufferView !== 'number')
+                    continue;
+                const bv = gltf.bufferViews[imgDef.bufferView];
+                if (!bv)
+                    continue;
+                const raw = bin.subarray(bv.byteOffset || 0, (bv.byteOffset || 0) + bv.byteLength);
+                const updated = await clampNonMetallicMrPng(raw);
+                imgDef.mimeType = 'image/png';
+                imgIdxToReplacement.set(idx, updated);
+            }
+        }
+        if (imgIdxToReplacement.size === 0) {
+            return buildGlbV2(gltf, bin);
+        }
+        const bvToReplacement = new Map();
+        for (const [imgIdx, buf] of imgIdxToReplacement.entries()) {
+            bvToReplacement.set(gltf.images[imgIdx].bufferView, buf);
+        }
+        // Re-pack all bufferViews in offset order with 4-byte alignment
+        const orderedBvIndices = gltf.bufferViews
+            .map((bv, i) => ({ i, off: bv.byteOffset || 0 }))
+            .sort((a, b) => a.off - b.off);
+        const parts = [];
+        let cursor = 0;
+        for (const { i } of orderedBvIndices) {
+            const bv = gltf.bufferViews[i];
+            const pad = (4 - (cursor % 4)) % 4;
+            if (pad > 0) {
+                parts.push(Buffer.alloc(pad));
+                cursor += pad;
+            }
+            const slice = bvToReplacement.get(i) ?? bin.subarray(bv.byteOffset || 0, (bv.byteOffset || 0) + bv.byteLength);
+            bv.byteOffset = cursor;
+            bv.byteLength = slice.length;
+            parts.push(slice);
+            cursor += slice.length;
+        }
+        const newBin = Buffer.concat(parts);
+        gltf.buffers = gltf.buffers || [{}];
+        if (gltf.buffers[0])
+            gltf.buffers[0].byteLength = newBin.length;
+        return buildGlbV2(gltf, newBin);
+    }
+    catch (err) {
+        console.warn('[paint-glb] normalizePaintedGlbPbr skipped:', err);
+        return glbBuffer;
+    }
+}
+
+
+/***/ }),
+
 /***/ 231:
 /***/ ((module) => {
 
@@ -957,6 +1179,7 @@ const fs = __importStar(__webpack_require__(24));
 const glb_compress_1 = __webpack_require__(950);
 const mesh_server_1 = __webpack_require__(497);
 const mv_texture_enhancer_1 = __webpack_require__(758);
+const paint_glb_1 = __webpack_require__(176);
 async function main() {
     const jobJsonPath = process.argv[2];
     if (!jobJsonPath) {
@@ -969,7 +1192,7 @@ async function main() {
         ? job.viewPaths.map((p) => fs.readFileSync(p))
         : [];
     // Step 1: multiview 4K texture enhancement (same guard as glb-worker-entry).
-    if (job.isPixal3D && mvBuffers.length === 4) {
+    if (job.isPixal3D && mvBuffers.length >= 2) {
         try {
             rawGlbBuf = await (0, mv_texture_enhancer_1.enhanceGlbWithMultiview4K)(rawGlbBuf, mvBuffers);
         }
@@ -977,10 +1200,21 @@ async function main() {
             console.warn('[glb-postprocess-cli] enhanceGlbWithMultiview4K skipped:', mvErr?.message || mvErr);
         }
     }
-    // Step 2: parse for print stats (same as glb-worker-entry).
-    const parsed = (0, mesh_server_1.parseGlbToPrintableMesh)(rawGlbBuf, 100);
-    // Step 3: meshopt + WebP compression (same as glb-worker-entry).
-    const compressedGlb = await (0, glb_compress_1.compressGlbBuffer)(rawGlbBuf);
+    // Step 2: Pixal3D models come out facing -Z; rotate 180 deg around Y (matches glb-worker-entry).
+    let glbBuf;
+    if (job.isPixal3D) {
+        glbBuf = (0, mesh_server_1.rotateGlbY180)(rawGlbBuf);
+    }
+    else if (job.isPaint) {
+        glbBuf = await (0, paint_glb_1.normalizePaintedGlbPbr)(rawGlbBuf, job.prompt || undefined);
+    }
+    else {
+        glbBuf = rawGlbBuf;
+    }
+    // Step 3: parse for print stats (same as glb-worker-entry).
+    const parsed = (0, mesh_server_1.parseGlbToPrintableMesh)(glbBuf, 100);
+    // Step 4: meshopt + WebP compression (same as glb-worker-entry).
+    const compressedGlb = await (0, glb_compress_1.compressGlbBuffer)(glbBuf);
     fs.writeFileSync(job.outGlbPath, compressedGlb);
     fs.writeFileSync(resultPath, JSON.stringify({
         ok: true,

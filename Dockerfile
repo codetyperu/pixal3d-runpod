@@ -129,23 +129,20 @@ RUN mkdir -p /opt/models/torch \
     && TORCH_HOME=/opt/models/torch python3 -c "import torch; m = torch.hub.load('valeoai/NAF', 'naf', pretrained=True, device='cpu', trust_repo=True); print('Baked NAF ok')" \
     && python3 -c "from huggingface_hub import snapshot_download; snapshot_download('camenduru/dinov3-vitl16-pretrain-lvd1689m', local_dir='/opt/models/dinov3'); snapshot_download('Ruicheng/moge-2-vitl', local_dir='/opt/models/moge2')"
 
-RUN python3 -m pip install --no-deps comfy-kitchen==0.2.43
+RUN python3 -m pip install --no-deps comfy-kitchen==0.2.43 \
+    && python3 -m pip install nodejs-wheel==22.20.0 \
+    && node -v && npm -v
 
 WORKDIR /app
-
-# Node.js v20.18.1 runtime for the GLB post-processing CLI (4K multiview
-# enhancement + meshopt + WebP compression offloaded from the Python worker).
-RUN wget -qO /tmp/node.tar.xz https://nodejs.org/dist/v20.18.1/node-v20.18.1-linux-x64.tar.xz \
-    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-    && rm -f /tmp/node.tar.xz
 
 # Node externals for glb_postprocess_cli.cjs (sharp, meshoptimizer,
 # @gltf-transform/*, adm-zip) installed under /opt/glb-post so they never
 # bust the code COPY layer cache.
 RUN npm install --prefix /opt/glb-post --no-audit --no-fund \
-    sharp@0.33.5 meshoptimizer@0.23.0 \
-    @gltf-transform/core@4.2.1 @gltf-transform/extensions@4.2.1 @gltf-transform/functions@4.2.1 \
-    adm-zip@0.5.16
+    sharp@0.35.6 meshoptimizer@1.3.0 \
+    @gltf-transform/core@4.5.1 @gltf-transform/extensions@4.5.1 @gltf-transform/functions@4.5.1 \
+    adm-zip@0.5.18 \
+    && NODE_PATH=/opt/glb-post/node_modules node -e "require('sharp'); require('meshoptimizer'); require('@gltf-transform/core'); require('@gltf-transform/extensions'); require('@gltf-transform/functions'); require('adm-zip'); console.log('Baked glb-post deps ok')"
 
 COPY handler.py cellocut_remesh.py flex_gemm_autotune.json glb_postprocess_cli.cjs /app/
 

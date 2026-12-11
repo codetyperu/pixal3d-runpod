@@ -3571,7 +3571,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     subprocess.run(
                         ["node", "--max-old-space-size=4096", _post_cli, job_json_path],
                         env={**os.environ, "NODE_PATH": "/opt/glb-post/node_modules"},
-                        timeout=120,
+                        timeout=180,
                         check=True,
                     )
                     with open(job_json_path + ".result.json", "r", encoding="utf-8") as _rf:
