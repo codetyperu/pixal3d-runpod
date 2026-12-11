@@ -1171,8 +1171,13 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     # two shell or two non-shell tets, so it follows the shell and only crosses open space to close small openings
     # Case #177: seal perforated thin outer clothing/hat shells over narrow inner skull cavities
     # without webbing external gaps (fingers/mugs/handles where d_tet >> 0.034 * scale).
-    d_lo = max(2.5 * eps, 0.018 * scale) if scale > 0 else (4.0 * eps)
-    d_hi = max(5.0 * eps, 0.034 * scale) if scale > 0 else (7.5 * eps)
+    # 4-Direction Tangent-Plane Open-Crevice Escape Guard: an opposing wall alone does not make a tet
+    # sandwiched; a collar-to-neck trench, glasses-to-visor slot, glasses-arm-to-head gap or finger gap
+    # also has a wall across it but stays open along the tangent plane, so probe 4 tangent directions
+    # at two radii: only tets confined in ALL 8 tangent probes stay sandwiched (a true enclosed
+    # double-wall pocket like #177 Santa's skull-under-hat cavity).
+    d_lo = max(2.2 * eps, 0.014 * scale) if scale > 0 else (4.0 * eps)
+    d_hi = max(4.2 * eps, 0.025 * scale) if scale > 0 else (7.0 * eps)
     cand_idx = ((~shell) & (~hull) & (d_tet < d_hi)).nonzero(as_tuple=True)[0]
     sandwiched = torch.zeros_like(shell)
     if cand_idx.numel() > 0:
@@ -1181,15 +1186,42 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
             p_c = tet_pts[tets[ci]].mean(1).to(device=device, dtype=tri_verts.dtype)
             q_c = q_tet[ci.to(device)]
             d_c = d_tet[ci].to(device=device, dtype=tri_verts.dtype)
+            # opposing wall along u1 = normalize(p_c - q_c): a wall across the tet from its centroid
+            u1 = torch.nn.functional.normalize(p_c - q_c, dim=-1, eps=1e-12)
             p_opp = p_c + 1.25 * (p_c - q_c)
             d_opp = _udf_exact(p_opp, tri_verts, tree=tree)[0]
-            sandwiched[ci] = (d_opp <= 0.95 * d_c).to(tets.device)
+            opp_ok = d_opp <= 0.90 * d_c
+            sub_idx = ci[opp_ok]
+            if sub_idx.numel() == 0:
+                continue
+            p_sub = p_c[opp_ok]
+            u1_sub = u1[opp_ok]
+            # orthonormal tangent frame perpendicular to u1
+            ref = torch.where(u1_sub.abs()[:, 0:1] < 0.9,
+                              torch.tensor([1.0, 0.0, 0.0], device=device, dtype=u1_sub.dtype),
+                              torch.tensor([0.0, 1.0, 0.0], device=device, dtype=u1_sub.dtype))
+            u2 = torch.nn.functional.normalize(torch.cross(u1_sub, ref, dim=-1), dim=-1, eps=1e-12)
+            u3 = torch.nn.functional.normalize(torch.cross(u1_sub, u2, dim=-1), dim=-1, eps=1e-12)
+            # 8 tangent escape probes at two radii: an open exterior crevice escapes along the tangent plane
+            r_esc = 1.35 * d_hi
+            r_esc2 = 1.95 * d_hi
+            probes = torch.cat([p_sub[:, None, :] + r_esc * u2[:, None, :],
+                                p_sub[:, None, :] - r_esc * u2[:, None, :],
+                                p_sub[:, None, :] + r_esc * u3[:, None, :],
+                                p_sub[:, None, :] - r_esc * u3[:, None, :],
+                                p_sub[:, None, :] + r_esc2 * u2[:, None, :],
+                                p_sub[:, None, :] - r_esc2 * u2[:, None, :],
+                                p_sub[:, None, :] + r_esc2 * u3[:, None, :],
+                                p_sub[:, None, :] - r_esc2 * u3[:, None, :]], dim=1)
+            d_tangent = _udf_exact(probes.reshape(-1, 3), tri_verts, tree=tree)[0].reshape(probes.shape[0], 8)
+            confined = (d_tangent[:, :4].max(dim=1).values <= 1.10 * d_hi) & (d_tangent[:, 4:].max(dim=1).values <= 1.20 * d_hi)
+            sandwiched[sub_idx[confined]] = True
     del q_tet
     j = nbr.clamp(min=0)
     d_pair = torch.maximum(d_tet[:, None], d_tet[j])
     ramp = ((d_pair - d_lo) / max(1e-9, d_hi - d_lo)).clamp(0.0, 1.0)
     any_sand = sandwiched[:, None] | sandwiched[j]
-    eff_fill = torch.where(any_sand, 0.35 + (fill - 0.35) * ramp, torch.full_like(ramp, float(fill)))
+    eff_fill = torch.where(any_sand, 0.55 + (fill - 0.55) * ramp, torch.full_like(ramp, float(fill)))
     mult = torch.where(shell[:, None] == shell[j], torch.where(shell[:, None], 1.0 + fill, 1.0 + eff_fill), 1.0)
     cap = torch.where(nbr >= 0, area * mult, 0.0)
     free = ~shell & ~hull
