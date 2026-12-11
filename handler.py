@@ -1571,30 +1571,61 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
             vgrad[1:-1] = np.abs(rgb[2:] - rgb[:-2]) * 0.6
             feats.append(np.concatenate([rgb * 0.35, chrom * 0.55, vgrad * 0.25], axis=2))
 
+        def _find_core_col(m: np.ndarray, rad: int, hint_x: Optional[int] = None, max_dev: int = 16) -> int:
+            h_m, w_m = m.shape
+            occ = m.astype(np.int32).sum(axis=0)
+            best_x = w_m // 2
+            best_s = -1
+            margin = max(2, w_m // 16)
+            for xx in range(margin, w_m - margin):
+                if hint_x is not None and abs(xx - hint_x) > max_dev:
+                    continue
+                s_val = int(occ[max(0, xx - rad) : min(w_m, xx + rad + 1)].sum())
+                if s_val > best_s:
+                    best_s = s_val
+                    best_x = xx
+            return best_x
+
+        core_x0 = _find_core_col(masks[0], rad=5)
+        core_x2 = _find_core_col(masks[2], rad=5, hint_x=(W - 1 - core_x0), max_dev=16)
+
         as_is_cost, swapped_cost = 0.0, 0.0
-        for y in range(12, 116):
+        for y in range(6, W - 6):
             xs = [np.where(m[y])[0] for m in masks]
-            if any(len(x) < 10 or int(x[-1] - x[0] + 1) < 10 for x in xs):
+            if any(len(x) < 4 for x in xs):
                 continue
-            w0, c0 = int(xs[0][-1] - xs[0][0] + 1), 0.5 * float(xs[0][0] + xs[0][-1])
-            w2, c2 = int(xs[2][-1] - xs[2][0] + 1), 0.5 * float(xs[2][0] + xs[2][-1])
 
-            def _seg(ft: np.ndarray, x0: float, x1: float) -> np.ndarray:
-                i0 = max(0, min(W - 1, int(round(x0))))
-                i1 = max(i0 + 1, min(W, int(round(x1))))
-                return ft[y, i0:i1].mean(axis=0)
+            def _qmean(ft: np.ndarray, fg_x: np.ndarray, q0: float = 0.28, q1: float = 0.72) -> np.ndarray:
+                i0 = max(0, int(len(fg_x) * q0))
+                i1 = max(i0 + 1, min(len(fg_x), int(math.ceil(len(fg_x) * q1))))
+                return ft[y, fg_x[i0:i1]].mean(axis=0)
 
-            f_v = _seg(feats[0], c0 - 0.20 * w0, c0 + 0.20 * w0)
-            b_v = _seg(feats[2], c2 - 0.20 * w2, c2 + 0.20 * w2)
+            f_v = _qmean(feats[0], xs[0])
+            b_v = _qmean(feats[2], xs[2])
             fb_diff = float(np.linalg.norm(f_v - b_v))
-            if fb_diff < 5.0:
+
+            half_c = max(3, min(10, int(round(0.16 * min(len(xs[0]), len(xs[2]))))))
+            c0_fg = xs[0][(xs[0] >= core_x0 - half_c) & (xs[0] <= core_x0 + half_c)]
+            c2_fg = xs[2][(xs[2] >= core_x2 - half_c) & (xs[2] <= core_x2 + half_c)]
+            if len(c0_fg) >= 3 and len(c2_fg) >= 3:
+                f_core = feats[0][y, c0_fg].mean(axis=0)
+                b_core = feats[2][y, c2_fg].mean(axis=0)
+                core_diff = float(np.linalg.norm(f_core - b_core))
+                if core_diff > fb_diff:
+                    f_v, b_v, fb_diff = f_core, b_core, core_diff
+
+            if fb_diff <= 5.0:
                 continue
 
-            w1, w3 = int(xs[1][-1] - xs[1][0] + 1), int(xs[3][-1] - xs[3][0] + 1)
-            q1_l = _seg(feats[1], xs[1][0], xs[1][0] + 0.28 * w1)
-            q1_r = _seg(feats[1], xs[1][-1] - 0.28 * w1, xs[1][-1] + 1)
-            q3_l = _seg(feats[3], xs[3][0], xs[3][0] + 0.28 * w3)
-            q3_r = _seg(feats[3], xs[3][-1] - 0.28 * w3, xs[3][-1] + 1)
+            def _edge_fg(ft: np.ndarray, fg_x: np.ndarray, from_left: bool) -> np.ndarray:
+                k = max(2, int(round(len(fg_x) * 0.28)))
+                sel = fg_x[:k] if from_left else fg_x[-k:]
+                return ft[y, sel].mean(axis=0)
+
+            q1_l = _edge_fg(feats[1], xs[1], True)
+            q1_r = _edge_fg(feats[1], xs[1], False)
+            q3_l = _edge_fg(feats[3], xs[3], True)
+            q3_r = _edge_fg(feats[3], xs[3], False)
 
             c_asis = (
                 np.linalg.norm(q1_l - f_v)
@@ -1608,8 +1639,9 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
                 + np.linalg.norm(q3_l - f_v)
                 + np.linalg.norm(q3_r - b_v)
             )
-            as_is_cost += float(c_asis) * fb_diff
-            swapped_cost += float(c_swap) * fb_diff
+            wt = (fb_diff - 5.0) * (fb_diff - 5.0)
+            as_is_cost += float(c_asis) * wt
+            swapped_cost += float(c_swap) * wt
 
         px_ratio = swapped_cost / max(1e-6, as_is_cost) if as_is_cost > 0 else 1.0
         dino_delta: Optional[float] = None
@@ -1635,24 +1667,28 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
                 with torch.inference_mode():
                     out_d = _SHARED_DINO(pixel_values=inp_t).last_hidden_state
                 sp_tokens = F.normalize(out_d[:, -1024:, :].reshape(4, 32, 32, -1), dim=-1).cpu()
-                # Match upper/mid body rows (4..27) excluding edge rings
+                core_d0 = _find_core_col(masks32[0], rad=1)
+                core_d2 = _find_core_col(masks32[2], rad=1, hint_x=(31 - core_d0), max_dev=4)
+                # Match upper/mid body rows (3..28) excluding edge rings
                 sim_asis, sim_swap, n_rows = 0.0, 0.0, 0
-                for r in range(4, 28):
+                for r in range(3, 29):
                     xs_d = [np.where(masks32[i][r])[0] for i in range(4)]
-                    if any(len(x) < 3 for x in xs_d):
+                    if any(len(x) < 2 for x in xs_d):
                         continue
-                    c0d = int((xs_d[0][0] + xs_d[0][-1]) // 2)
-                    c2d = int((xs_d[2][0] + xs_d[2][-1]) // 2)
+                    c0_mid = int(xs_d[0][len(xs_d[0]) // 2])
+                    c2_mid = int(xs_d[2][len(xs_d[2]) // 2])
+                    c0d = core_d0 if bool(masks32[0][r, core_d0]) else c0_mid
+                    c2d = core_d2 if bool(masks32[2][r, core_d2]) else c2_mid
                     f_tok = sp_tokens[0, r, max(0, c0d - 1) : min(32, c0d + 2)].mean(0)
                     b_tok = sp_tokens[2, r, max(0, c2d - 1) : min(32, c2d + 2)].mean(0)
                     f_tok = F.normalize(f_tok, dim=0)
                     b_tok = F.normalize(b_tok, dim=0)
-                    if float((f_tok * b_tok).sum()) > 0.85:
+                    if float((f_tok * b_tok).sum()) > 0.88:
                         continue
-                    q1_lt = F.normalize(sp_tokens[1, r, xs_d[1][0] : xs_d[1][0] + 2].mean(0), dim=0)
-                    q1_rt = F.normalize(sp_tokens[1, r, max(0, xs_d[1][-1] - 1) : xs_d[1][-1] + 1].mean(0), dim=0)
-                    q3_lt = F.normalize(sp_tokens[3, r, xs_d[3][0] : xs_d[3][0] + 2].mean(0), dim=0)
-                    q3_rt = F.normalize(sp_tokens[3, r, max(0, xs_d[3][-1] - 1) : xs_d[3][-1] + 1].mean(0), dim=0)
+                    q1_lt = F.normalize(sp_tokens[1, r, xs_d[1][:2]].mean(0), dim=0)
+                    q1_rt = F.normalize(sp_tokens[1, r, xs_d[1][-2:]].mean(0), dim=0)
+                    q3_lt = F.normalize(sp_tokens[3, r, xs_d[3][:2]].mean(0), dim=0)
+                    q3_rt = F.normalize(sp_tokens[3, r, xs_d[3][-2:]].mean(0), dim=0)
                     sim_asis += float((q1_lt * f_tok).sum() + (q1_rt * b_tok).sum() + (q3_rt * f_tok).sum() + (q3_lt * b_tok).sum())
                     sim_swap += float((q1_rt * f_tok).sum() + (q1_lt * b_tok).sum() + (q3_lt * f_tok).sum() + (q3_rt * b_tok).sum())
                     n_rows += 1
@@ -1664,9 +1700,9 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
                 print(f"[pixal3d] MV DINO orientation check skipped: {d_exc}", flush=True)
 
         if dino_delta is not None:
-            should_swap = (px_ratio < 0.72 and dino_delta <= 0.02) or (px_ratio < 1.05 and dino_delta < -0.04)
+            should_swap = (px_ratio < 0.86 and dino_delta <= 0.02) or (px_ratio < 1.08 and dino_delta < -0.03)
         else:
-            should_swap = px_ratio < 0.72
+            should_swap = px_ratio < 0.86
 
         print(
             f"[pixal3d] MV side-profile orientation check: px_ratio={px_ratio:.3f} dino_delta={dino_delta} swapped={should_swap}",
@@ -1728,20 +1764,24 @@ def _canonicalize_mv_views(rgba_views: List[Image.Image]) -> List[Image.Image]:
                         s1 = int(round(max(MARGIN - int(xs1_full.min()), min(W_C - 1 - MARGIN - int(xs1_full.max()), t1))))
                         s3 = int(round(max(MARGIN - int(xs3_full.min()), min(W_C - 1 - MARGIN - int(xs3_full.max()), t3))))
                         if s1 * anti > 0 and s3 * -anti > 0 and min(abs(s1), abs(s3)) >= 6:
-                            def _shift_x(pil_im: Image.Image, dx: int) -> Image.Image:
-                                arr_s = np.array(pil_im, dtype=np.uint8)
+                            def _shift_x_native(pil_im: Image.Image, dx_1k: int) -> Image.Image:
+                                w_nat, _ = pil_im.size
+                                dx = int(round(dx_1k * (float(w_nat) / float(W_C))))
+                                if dx == 0:
+                                    return pil_im
+                                arr_s = np.array(pil_im.convert("RGBA"), dtype=np.uint8)
                                 dst_s = np.zeros_like(arr_s)
                                 src0 = max(0, -dx)
-                                src1 = min(W_C, W_C - dx)
+                                src1 = min(w_nat, w_nat - dx)
                                 if src1 > src0:
                                     dst_s[:, src0 + dx : src1 + dx] = arr_s[:, src0:src1]
                                 return Image.fromarray(dst_s)
 
-                            imgs_1k[1] = _shift_x(imgs_1k[1], s1)
-                            imgs_1k[3] = _shift_x(imgs_1k[3], s3)
-                            views = imgs_1k
+                            views = list(views)
+                            views[1] = _shift_x_native(views[1], s1)
+                            views[3] = _shift_x_native(views[3], s3)
                             print(
-                                f"[pixal3d] MV turntable cranium-axis shift: v1 {s1:+d}px, v3 {s3:+d}px",
+                                f"[pixal3d] MV turntable cranium-axis shift (native res): v1 {s1:+d}px@1k, v3 {s3:+d}px@1k",
                                 flush=True,
                             )
     except Exception as exc:
@@ -3332,11 +3372,33 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                 rgba_views = list(_vpool.map(load_input_image, views_input[:4]))
             pipeline = get_mv_pipeline()
             pipeline._silhouette_guard_ctx = None
-            if not inp.get("transforms"):
+            raw_transforms = inp.get("transforms")
+            is_canonical_4 = len(rgba_views) == 4 and (
+                not raw_transforms
+                or (
+                    isinstance(raw_transforms, list)
+                    and len(raw_transforms) == 4
+                    and float(
+                        np.max(
+                            np.abs(
+                                np.asarray(raw_transforms, dtype=np.float32)
+                                - np.asarray(CANONICAL_TRANSFORMS_4, dtype=np.float32)
+                            )
+                        )
+                    )
+                    < 1e-3
+                )
+            )
+            if is_canonical_4:
                 rgba_views = _canonicalize_mv_views(rgba_views)
+                mv_transforms_arg = None
+            elif not raw_transforms:
+                rgba_views = _canonicalize_mv_views(rgba_views)
+                mv_transforms_arg = None
             else:
                 rgba_views = _align_side_profiles_projective_consistency(rgba_views)
                 rgba_views = _clip_rear_view_phantom_overhang(rgba_views)
+                mv_transforms_arg = raw_transforms
             if bool(inp.get("enhance_front_texture_mv", False)):
                 front_hi_rgba = rgba_views[0]
                 front_camera_params = {
@@ -3344,7 +3406,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
                     "distance": CANONICAL_RADIUS,
                     "mesh_scale": 1.0,
                 }
-            mv_bundle = _build_mv_bundle(rgba_views, inp.get("transforms"))
+            mv_bundle = _build_mv_bundle(rgba_views, mv_transforms_arg)
             try:
                 with torch.inference_mode():
                     mesh_list, (_, _, grid_res) = pipeline.run_mv(
