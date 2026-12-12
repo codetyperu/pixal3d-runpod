@@ -2392,6 +2392,12 @@ def _seal_residual_interior_backplate_gpu(
 
     z_front_target = np.where(is_narrow_c, mz_f_narrow - 0.0004, mz_f_wide - 0.0015)
     z_back = np.clip(np.minimum(mz_back_c, z_front_target - 0.0040), -0.47, 0.45)
+    # Cases #316 / #310: mz_back_c is the FAR side of the whole object, so the membrane used to be a
+    # wall running through the entire head/plaque depth. After the solid remesh those deep side walls
+    # survive as translucent horizontal fins on cheeks/ears (#316) and striped slabs inside holes
+    # (#310). The backplate is only meant to be a THIN membrane just behind the surrounding surface:
+    # cap its depth to ~2% of the object size.
+    z_back = np.maximum(z_back, z_front_target - 0.020)
     z_front = np.clip(z_front_target, z_back + 0.0025, 0.46)
 
     u_c = cx.astype(np.float32) / float(R)

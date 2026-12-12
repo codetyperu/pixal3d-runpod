@@ -3736,6 +3736,59 @@ function calibrateColorGains(views, pos, nrm, uv, baseRgba, texW, texH) {
     }
     return [baseGainR, baseGainG, baseGainB];
 }
+// Per-point projection candidates (max 4 cameras), module-level to keep evaluatePointProjection allocation-free.
+const candCos = new Float64Array(8);
+const candW = new Float64Array(8);
+const candNorm = new Float64Array(8);
+const candR = new Float64Array(8);
+const candG = new Float64Array(8);
+const candB = new Float64Array(8);
+let candCount = 0;
+/** Pure incidence cosine of camera slot camIdx at a surface point (no visibility / alpha tests). */
+function geometricViewCos(camIdx, pmx, pmy, pmz, pnx, pny, pnz) {
+    let cx;
+    let cz;
+    let cnx;
+    let cnz;
+    if (camIdx === 0) {
+        cx = pmx;
+        cz = pmz;
+        cnx = pnx;
+        cnz = pnz;
+    }
+    else if (camIdx === 2) {
+        cx = -pmx;
+        cz = -pmz;
+        cnx = -pnx;
+        cnz = -pnz;
+    }
+    else if (camIdx === 1) {
+        cx = -pmz;
+        cz = pmx;
+        cnx = -pnz;
+        cnz = pnx;
+    }
+    else {
+        cx = pmz;
+        cz = -pmx;
+        cnx = pnz;
+        cnz = -pnx;
+    }
+    const pDepth = Math.max(0.05, CANONICAL_RADIUS - cz);
+    const rayLen = Math.hypot(cx, pmy, pDepth) || 1;
+    return (-cx * cnx - pmy * pny + pDepth * cnz) / rayLen;
+}
+function pushProjectionCandidate(cosTheta, w, wNorm, r, g, b) {
+    if (candCount >= 8)
+        return;
+    candCos[candCount] = cosTheta;
+    candW[candCount] = w;
+    candNorm[candCount] = wNorm;
+    candR[candCount] = r;
+    candG[candCount] = g;
+    candB[candCount] = b;
+    candCount++;
+}
 /**
  * Evaluates multi-view projection at a single 3D surface point (pmx, pmy, pmz) with normal (pnx, pny, pnz)
  * into outProj [wSum, wMax, mvR, mvG, mvB] with zero heap allocations.
@@ -3755,6 +3808,7 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
     let fbAccR = 0;
     let fbAccG = 0;
     let fbAccB = 0;
+    candCount = 0;
     // Pass 0: Front (0°) and Back (180°) hemispheres
     for (let vi = 0; vi < views.length; vi++) {
         const vp = views[vi];
@@ -3781,7 +3835,7 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             cnx = -pnx;
             cnz = -pnz;
         }
-        const cosMin = camIdx === 0 ? 0.14 : 0.20;
+        const cosMin = camIdx === 0 ? Number(process.env.MV_TEX_FRONT_COSMIN || 0.14) : 0.20;
         const pDepth = Math.max(0.05, CANONICAL_RADIUS - cz);
         const rayLen = Math.hypot(cx, pmy, pDepth) || 1;
         const cosTheta = (-cx * cnx - pmy * pny + pDepth * cnz) / rayLen;
@@ -3866,8 +3920,10 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             effG = clamp(bG * (1 - trust) + lG * trust + (sG - lG) * detKeep, 0, 255);
             effB = clamp(bB * (1 - trust) + lB * trust + (sB - lB) * detKeep, 0, 255);
         }
-        const ang = camIdx === 0 ? smoothstep(0.14, 0.48, cosTheta) : smoothstep(0.20, 0.72, cosTheta);
-        const camBoost = camIdx === 0 ? 2.4 : 1.30;
+        const ang = camIdx === 0
+            ? smoothstep(Number(process.env.MV_TEX_FRONT_ANG_LO || 0.14), Number(process.env.MV_TEX_FRONT_ANG_HI || 0.48), cosTheta)
+            : smoothstep(0.20, 0.72, cosTheta);
+        const camBoost = camIdx === 0 ? TUNE_FRONT_BOOST : 1.30;
         const w = ang * ang * camBoost * wAlpha * wVis * wOcc;
         if (w <= 0.005)
             continue;
@@ -3902,18 +3958,13 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
         fbAccR += w * effR;
         fbAccG += w * effG;
         fbAccB += w * effB;
-        wSum += w;
         const wNormCand = w / camBoost;
         if (wNormCand > fbMaxNorm)
             fbMaxNorm = wNormCand;
-        if (wNormCand > wMax)
-            wMax = wNormCand;
-        accR += w * effR;
-        accG += w * effG;
-        accB += w * effB;
+        pushProjectionCandidate(cosTheta, w, wNormCand, effR, effG, effB);
     }
     // Smooth C1 wide Front ownership & visual-hull rim suppression plus trust-weighted consensus.
-    let wFrontSuppress = 1 - smoothstep(0.20, 0.46, Math.max(frontCos * frontQual, frontHullCos));
+    let wFrontSuppress = 1 - smoothstep(TUNE_SUPP_LO, TUNE_SUPP_HI, Math.max(frontCos * frontQual, frontHullCos));
     // Thin protruding front-visible feature (<= 46px wide at 2048px): keep front
     // ownership so Pass 1 side views cannot ghost-blend staggered far-hand seams.
     if (frontThinSpanPx <= 46) {
@@ -4043,13 +4094,41 @@ function evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, bR, bG, bB
             const w = ang * ang * ang * camBoost * wAlpha * wVis * wOcc * wInternalRim * wConsensus * wFrontSuppress;
             if (w <= 0.005)
                 continue;
-            wSum += w;
-            const wNormCand = w / camBoost;
-            if (wNormCand > wMax)
-                wMax = wNormCand;
-            accR += w * effR;
-            accG += w * effG;
-            accB += w * effB;
+            pushProjectionCandidate(cosTheta, w, w / camBoost, effR, effG, effB);
+        }
+    }
+    // View-dominance resolve (case #279): a view whose incidence cosine is far below the best view's
+    // cosine is foreshortened and picks up the wrong content (hair / ear shadow / cheek shading smeared
+    // across the surface -> dark hard-edged stripes at the front->side hand-off). Weight every candidate
+    // by smoothstep(DOM_LO, DOM_HI, cos_i / cos_best) so the hand-off follows the true viewing angle
+    // continuously instead of the old narrow front-ownership cut.
+    if (candCount > 0) {
+        let cosBest = 0;
+        for (let ci = 0; ci < candCount; ci++)
+            if (candCos[ci] > cosBest)
+                cosBest = candCos[ci];
+        // Geometric best cosine over ALL cameras (even ones that failed visibility/trust): when the
+        // best-facing view is rejected, an oblique leftover view must not take over the whole texel
+        // (ear / cheek dark crescents); it is held to 0.6 x the geometric optimum instead.
+        let cosGeomBest = 0;
+        for (let vi = 0; vi < views.length; vi++) {
+            const gc = geometricViewCos(views[vi].camIndex, pmx, pmy, pmz, pnx, pny, pnz);
+            if (gc > cosGeomBest)
+                cosGeomBest = gc;
+        }
+        cosBest = Math.max(cosBest, TUNE_DOM_GEOM * cosGeomBest);
+        for (let ci = 0; ci < candCount; ci++) {
+            const dom = cosBest > 1e-6 ? smoothstep(TUNE_DOM_LO, TUNE_DOM_HI, candCos[ci] / cosBest) : 1;
+            const wd = candW[ci] * dom;
+            if (wd <= 0.0005)
+                continue;
+            wSum += wd;
+            const wn = candNorm[ci] * dom;
+            if (wn > wMax)
+                wMax = wn;
+            accR += wd * candR[ci];
+            accG += wd * candG[ci];
+            accB += wd * candB[ci];
         }
     }
     outProj[0] = wSum;
@@ -4488,6 +4567,16 @@ async function syncSideViewsTo3DMesh(viewPngBuffers, pos, idx, nrm, uv, baseRgba
  * from all canonical turnaround views (`0°`, `90°`, `180°`, `270°`) using two-scale Z-buffer occlusion,
  * exact canonical camera projection, and 3D Laplacian mesh-graph color harmonization.
  */
+// Front->side hand-off tuning, case #279 (dark hard-edged cheek/ear stripes at the front->side seam).
+// Side suppression now starts late (front cos 0.50..0.90) and the continuous view-dominance weight
+// (cos_i / cos_best) does the hand-off; env overrides are for local A/B experiments only.
+const TUNE_SUPP_LO = Number(process.env.MV_TEX_SUPP_LO || 0.50);
+const TUNE_SUPP_HI = Number(process.env.MV_TEX_SUPP_HI || 0.90);
+const TUNE_FRONT_BOOST = Number(process.env.MV_TEX_FRONT_BOOST || 2.4);
+const TUNE_DOM_GEOM = Number(process.env.MV_TEX_DOM_GEOM || 0.9);
+const TUNE_DOM_LO = Number(process.env.MV_TEX_DOM_LO || 0.75);
+const TUNE_DOM_HI = Number(process.env.MV_TEX_DOM_HI || 0.95);
+const DEBUG_COVERAGE = process.env.MV_TEX_DEBUG_COVERAGE === '1';
 async function enhanceGlbWithMultiview4K(glbBuffer, viewPngBuffers) {
     if (!viewPngBuffers || viewPngBuffers.length < 2) {
         return glbBuffer;
@@ -4552,6 +4641,15 @@ async function enhanceGlbWithMultiview4K(glbBuffer, viewPngBuffers) {
             ? [0, 1, 3]
             : [0, 1, 2, 3];
     const views = await Promise.all(camIndices.map((camIdx, i) => prepareViewData(viewPngBuffers[i], camIdx, pos, nrm, idx, uv, baseRgba, texW, texH)));
+    // Debug-only (local diagnostics): MV_TEX_DEBUG_CAMS="0,1" keeps only these camera slots.
+    const debugCams = (process.env.MV_TEX_DEBUG_CAMS || '').trim();
+    if (debugCams) {
+        const keep = new Set(debugCams.split(',').map((s) => Number(s.trim())));
+        for (let i = views.length - 1; i >= 0; i--) {
+            if (!keep.has(views[i].camIndex))
+                views.splice(i, 1);
+        }
+    }
     const [baseGainR, baseGainG, baseGainB] = calibrateColorGains(views, pos, nrm, uv, baseRgba, texW, texH);
     const texTotal = texW * texH;
     const outRgba = new Uint8Array(texTotal * 4);
@@ -4628,6 +4726,13 @@ async function enhanceGlbWithMultiview4K(glbBuffer, viewPngBuffers) {
                 const hG = clamp(bG + (w0 * dg0 + w1 * dg1 + w2 * dg2), 0, 255);
                 const hB = clamp(bB + (w0 * db0 + w1 * db1 + w2 * db2), 0, 255);
                 evaluatePointProjection(views, pmx, pmy, pmz, pnx, pny, pnz, hR, hG, hB, true, rgbTmp, lowTmp, projOut);
+                if (DEBUG_COVERAGE) {
+                    // Local diagnostics only: R = total projection weight, G = strongest single-view weight, B = base luma.
+                    outRgba[baseOff] = clamp(Math.round(projOut[0] * 120), 0, 255);
+                    outRgba[baseOff + 1] = clamp(Math.round(projOut[1] * 255), 0, 255);
+                    outRgba[baseOff + 2] = clamp(Math.round(0.299 * hR + 0.587 * hG + 0.114 * hB) >> 1, 0, 255);
+                    continue;
+                }
                 if (projOut[0] > 0.01) {
                     const blend = Math.min(0.975, smoothstep(0.015, 0.40, Math.min(1, projOut[1])) * 0.975);
                     outRgba[baseOff] = clamp(Math.round(hR * (1 - blend) + projOut[2] * blend), 0, 255);

@@ -794,9 +794,15 @@ def _filter_components(verts: torch.Tensor, faces: torch.Tensor,
                                  reduce="amax", include_self=True)
         big_min = comp_min[large]
         big_max = comp_max[large]
-        enclosed = ((comp_min >= big_min).all(dim=-1)
-                    & (comp_max <= big_max).all(dim=-1))
-        enclosed[large] = False
+        # Case #287: a plain "bbox inside the largest's bbox" test is NOT enclosure -- a detached
+        # wheel / wing mirror / handle / paw always lies inside the bbox of the body that owns
+        # the other wheels, so the old rule silently deleted whole wheels (rear wheel vanished).
+        # The bbox is only a cheap necessary pre-filter; the decision is the +X ray parity test
+        # of the component centroid against the largest component below (true cavity shells only).
+        bbox_inside = ((comp_min >= big_min).all(dim=-1)
+                       & (comp_max <= big_max).all(dim=-1))
+        bbox_inside[large] = False
+        enclosed = torch.zeros_like(bbox_inside)
 
         face_centroid = face_v.mean(dim=1)
         comp_centroid = torch.zeros((C, 3), dtype=verts.dtype, device=device)
@@ -807,11 +813,10 @@ def _filter_components(verts: torch.Tensor, faces: torch.Tensor,
         bv0 = verts[big_faces[:, 0]]
         bv1 = verts[big_faces[:, 1]]
         bv2 = verts[big_faces[:, 2]]
-        candidates = torch.nonzero((keep & ~enclosed)
+        candidates = torch.nonzero((keep & bbox_inside)
                                    & (torch.arange(C, device=device) != large),
                                    as_tuple=True)[0]
-        for ci in candidates.tolist():
-            origin = comp_centroid[ci]
+        def _ray_parity_odd(origin: torch.Tensor) -> bool:
             # the +X ray hits the triangles whose YZ projection contains the origin
             oy, oz = origin[1], origin[2]
             s12 = (bv1[:, 1] - oy) * (bv2[:, 2] - oz) - (bv1[:, 2] - oz) * (bv2[:, 1] - oy)
@@ -824,8 +829,22 @@ def _filter_components(verts: torch.Tensor, faces: torch.Tensor,
             inv_t = 1.0 / total.where(total.abs() > 1e-20, torch.ones_like(total))
             hit_x = (s12 * bv0[:, 0] + s20 * bv1[:, 0] + s01 * bv2[:, 0]) * inv_t
             crossings = int((inside_yz & (hit_x > origin[0])).sum().item())
-            if crossings % 2 == 1:
-                enclosed[ci] = True
+            return crossings % 2 == 1
+
+        for ci in candidates.tolist():
+            # Case #287: enclosed = the centroid AND >= 85% of 24 surface samples of the component
+            # lie inside the largest solid (a real inner cavity shell). A wheel / mirror / paw that
+            # merely straddles the body surface or sits in a wheel arch never passes this vote.
+            if not _ray_parity_odd(comp_centroid[ci]):
+                continue
+            comp_pts = face_centroid[inv == ci]
+            n_s = min(24, int(comp_pts.shape[0]))
+            if n_s > 1:
+                idx = torch.linspace(0, comp_pts.shape[0] - 1, n_s, device=device).long()
+                votes = sum(1 for p in comp_pts[idx] if _ray_parity_odd(p))
+                if votes < int(math.ceil(0.85 * n_s)):
+                    continue
+            enclosed[ci] = True
         keep = keep & ~enclosed
 
     if keep.all():
