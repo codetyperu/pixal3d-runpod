@@ -3530,7 +3530,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     steps_default = int(inp.get("steps", 20))
     ss_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
     shape_params = {"steps": steps_default, "guidance_strength": 7.5, "guidance_rescale": 0.5, "rescale_t": 3.0}
-    default_tex_cap = 10 if is_mv else 14
+    default_tex_cap = 12 if is_mv else 14
     tex_steps = min(steps_default, default_tex_cap) if "steps" in inp else default_tex_cap
     tex_params = {"steps": tex_steps, "guidance_strength": 1.0, "guidance_rescale": 0.0, "rescale_t": 3.0}
     if isinstance(inp.get("sparse_structure_sampler_params"), dict):
