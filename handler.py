@@ -1102,17 +1102,44 @@ def _install_safe_decode_patch() -> None:
     print("[pixal3d] Installed pre-decode VRAM offload + micro-pinhole seal patch", flush=True)
 
 
+def _pipeline_has_cpu_weights(pipe: Any) -> bool:
+    """True, если у пайплайна (не low_vram) часть весов осталась на CPU после неудачного job (OOM)."""
+    try:
+        for m in getattr(pipe, "models", {}).values():
+            p = next(m.parameters(), None)
+            if p is not None and p.device.type != "cuda":
+                return True
+        for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
+            ext = getattr(pipe, f"image_cond_model_{k}", None)
+            if ext is None:
+                continue
+            p = next(ext.parameters(), None)
+            if p is not None and p.device.type != "cuda":
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _restore_pipeline_to_gpu(pipe: Any) -> None:
     if pipe is None or getattr(pipe, "low_vram", True) or not torch.cuda.is_available():
         return
-    try:
-        pipe.cuda()
-        for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
-            ext = getattr(pipe, f"image_cond_model_{k}", None)
-            if ext is not None:
-                ext.cuda()
-    except Exception as exc:
-        print(f"[pixal3d] Pipeline GPU restore notice: {exc}", flush=True)
+    # После OOM видеопамять может быть занята хвостами: чистим и пробуем несколько раз,
+    # иначе пайплайн остаётся наполовину на CPU и следующий job падает с device mismatch.
+    for attempt in range(3):
+        try:
+            gc.collect()
+            torch.cuda.empty_cache()
+            pipe.cuda()
+            for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
+                ext = getattr(pipe, f"image_cond_model_{k}", None)
+                if ext is not None:
+                    ext.cuda()
+            if not _pipeline_has_cpu_weights(pipe):
+                return
+        except Exception as exc:
+            print(f"[pixal3d] Pipeline GPU restore notice (attempt {attempt + 1}): {exc}", flush=True)
+        time.sleep(1.0)
 
 
 def _use_low_vram() -> bool:
@@ -1171,6 +1198,10 @@ def get_single_pipeline() -> Pixal3DImageTo3DPipeline:
         for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
             getattr(_SINGLE_PIPE, f"image_cond_model_{k}").cuda()
 
+    elif not low_vram and _pipeline_has_cpu_weights(_SINGLE_PIPE):
+        print("[pixal3d] Single pipeline had CPU weights after a failed job; restoring to GPU", flush=True)
+        _restore_pipeline_to_gpu(_SINGLE_PIPE)
+
     _ACTIVE_GPU_MODE = "single"
     return _SINGLE_PIPE
 
@@ -1223,6 +1254,9 @@ def get_mv_pipeline() -> Pixal3DMVImageTo3DPipeline:
         _MV_PIPE.cuda()
         for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
             getattr(_MV_PIPE, f"image_cond_model_{k}").cuda()
+    elif not low_vram and _pipeline_has_cpu_weights(_MV_PIPE):
+        print("[pixal3d] MV pipeline had CPU weights after a failed job; restoring to GPU", flush=True)
+        _restore_pipeline_to_gpu(_MV_PIPE)
 
     _ACTIVE_GPU_MODE = "mv"
     return _MV_PIPE
@@ -3199,11 +3233,9 @@ def export_glb_file(
                 glb = _run_to_glb(safe_dec, safe_tex)
         finally:
             if should_restore and active_pipe is not None:
-                active_pipe.cuda()
-                for k in ("ss", "shape_512", "shape_1024", "tex_1024"):
-                    ext = getattr(active_pipe, f"image_cond_model_{k}", None)
-                    if ext is not None:
-                        ext.cuda()
+                # Не роняем уже собранный GLB: при нехватке памяти (OOM в .cuda()) пайплайн
+                # дозагрузится на GPU в конце job / в начале следующего (get_single_pipeline self-heal).
+                _restore_pipeline_to_gpu(active_pipe)
 
     glb.apply_transform(PIXAL3D_GLB_ROT)
     _ensure_opaque_pbr_alpha(glb)
